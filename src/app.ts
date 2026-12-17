@@ -1,0 +1,3706 @@
+import {
+  type Seg,
+  type ShapeTool,
+  angleOf,
+  clamp,
+  deg,
+  dist,
+  normDeg,
+  polar,
+  rad,
+  ringCentroid,
+  rotateAround,
+  roundTo,
+  segmentInfo,
+  shapePreview,
+  signedArea,
+  sub,
+} from './geometry';
+import {
+  OP_LABEL,
+  baseAngle,
+  baseSide,
+  canFill,
+  cloneDoc,
+  defaultPattern,
+  demoDoc,
+  docsEqual,
+  findItem,
+  hitItemBody,
+  isEqui,
+  itemBBox,
+  itemCenter,
+  kindLabel,
+  lineAngle,
+  lineLength,
+  moveItem,
+  newDoc,
+  newId,
+  opAllowed,
+  paletteColor,
+  patternSegments,
+  resizePolygon,
+  rotateItem,
+  sanitizeDoc,
+  scaleItem,
+} from './doc';
+import { drawingSvg, jobSvg } from './svg';
+import { UndoHistory } from './history';
+import { evalNumeric } from './expr';
+import {
+  TEXT_DEFAULTS,
+  TEXT_LIMITS,
+  type TextLayout,
+  isFontId,
+  isStrokeFont,
+  textLayout,
+  textStyleOf,
+} from './fonts';
+import { findSnap, movePois, snapMove, type SnapResult } from './snap';
+import { Viewport } from './view';
+import {
+  TRACE_POWER,
+  buildFrame,
+  buildJob,
+  buildTrace,
+  estimateJob,
+  jobBounds,
+  jobOps,
+  type Job,
+} from './gcode';
+import { CancelledError, GrblController, type MachineStatus } from './machine/grbl';
+import { SimulatorTransport } from './machine/simulator';
+import { WebSerialTransport, webSerialAvailable, type Transport } from './machine/transport';
+import type { Doc, Entry, Item, Op, Section, TextAlign, TextStyle, Tool, Vec2 } from './types';
+import { addDialogBody, renderPanel } from './ui/panels';
+import {
+  button,
+  fmtNum,
+  fmtTime,
+  h,
+  kv,
+  note,
+  openDialog,
+  toast,
+} from './ui/dom';
+import { iconSvg } from './ui/icons';
+
+export type GeoField =
+  | 'x'
+  | 'y'
+  | 'w'
+  | 'h'
+  | 'rot'
+  | 'r'
+  | 'len'
+  | 'ang'
+  | 'triang'
+  | 'triside'
+  | 'tsize'
+  | 'track'
+  | 'lead'
+  | 'hatch';
+export type PatternField = 'n' | 't' | 'rotate' | 'margin';
+
+const STORAGE_KEY = 'loom.doc.v1';
+const PAPER = '#fffdf9';
+const DESK = '#efe8db';
+const ACCENT = '#cf5a1e';
+
+const SNAP_PX = 15;
+const HIT_PX = 8;
+const DRAG_PX = 4;
+const ROTATE_OFFSET_PX = 36;
+
+type Corner = 'sw' | 'se' | 'ne' | 'nw';
+
+type Draft =
+  | { kind: 'polygon'; points: Vec2[] }
+  | { kind: 'line'; points: Vec2[] }
+  | { kind: 'circle'; center: Vec2; radius: number | null }
+  | { kind: 'shape'; shape: ShapeTool; start: Vec2 };
+
+type PillTarget =
+  | { type: 'draft' }
+  | { type: 'vertex'; itemId: string; index: number }
+  | { type: 'equi'; itemId: string };
+
+interface EditorState {
+  target: PillTarget;
+  pointIndex: number;
+  /** the vertex the new segment starts from (B) */
+  prevPoint: Vec2;
+  /** the vertex before B (Z); null for the very first segment, which edits a signed heading from +X */
+  zPoint: Vec2 | null;
+  /** which side of the previous segment the angle is measured on (+1 left / -1 right) */
+  side: 1 | -1;
+  basePoints: Vec2[];
+  len: number;
+  /** first segment: signed heading; otherwise the smaller angle at B, 0..180 */
+  ang: number;
+  first: boolean;
+  anchor: Vec2;
+}
+
+interface Handle {
+  kind: 'vertex' | 'radius' | 'scale' | 'rotate';
+  p: Vec2;
+  index: number;
+  corner?: Corner;
+}
+
+interface GestureBase {
+  pid: number;
+  downScreen: Vec2;
+  downWorld: Vec2;
+}
+
+type Gesture =
+  | (GestureBase & { type: 'pan'; sx: number; sy: number; tx: number; ty: number })
+  | { type: 'pinch'; d0: number; scale0: number; wx: number; wy: number }
+  | (GestureBase & { type: 'move'; itemId: string; base: Item; grabIndex: number })
+  | (GestureBase & { type: 'vertex'; itemId: string; index: number; base: Item })
+  | (GestureBase & { type: 'radius'; itemId: string; base: Item })
+  | (GestureBase & {
+      type: 'scale';
+      itemId: string;
+      base: Item;
+      anchor: Vec2;
+      corner: Vec2;
+      cornerKey: Corner;
+    })
+  | (GestureBase & {
+      type: 'rotate';
+      itemId: string;
+      base: Item;
+      pivot: Vec2;
+      startAngle: number;
+      baseRot: number;
+    });
+
+interface GhostSpec {
+  text: string;
+  world: Vec2;
+  dy: number;
+}
+
+interface JobState {
+  phase: 'idle' | 'running' | 'paused' | 'done' | 'error';
+  title: string;
+  done: number;
+  total: number;
+  started: number;
+}
+
+export interface JobInfo {
+  entries: number;
+  seconds: number;
+  w: number;
+  h: number;
+  empty: boolean;
+  outside: boolean;
+  entrySeconds: Map<string, number>;
+}
+
+const byId = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
+const midOf = (a: Vec2, b: Vec2): Vec2 => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+const signedDeg = (a: number): string => `${a >= 0 ? '+' : ''}${fmtNum(a, 1)}°`;
+/** Pill text: first segment shows a signed heading from +X; later ones the smaller angle (no sign). */
+const segText = (l: number, a: number, first = false): string =>
+  `${fmtNum(l, 1)} mm · ${first ? signedDeg(a) : `${fmtNum(a, 1)}°`}`;
+
+function ledClass(state: string): string {
+  if (state === 'offline' || !state) return '';
+  if (state === 'alarm' || state === 'door') return 'alarm';
+  if (state === 'run' || state === 'jog' || state === 'hold') return 'busy';
+  return 'ok';
+}
+
+export class App {
+  readonly view = new Viewport();
+  readonly hist: UndoHistory<Doc>;
+  grbl: GrblController | null = null;
+
+  section: Section = 'draw';
+  tool: Tool = 'select';
+  snapEnabled = true;
+  selectedId: string | null = null;
+  clipboard: Item | null = null;
+  readonly layoutSelection = new Set<string>();
+  goMode = false;
+  jogStep = 1;
+
+  private canvas!: HTMLCanvasElement;
+  private ctx!: CanvasRenderingContext2D;
+  private stage!: HTMLElement;
+  private panel!: HTMLElement;
+  private hintEl!: HTMLElement;
+  private zoomLabel!: HTMLElement;
+  private paletteEl!: HTMLElement;
+  private btnUndo!: HTMLButtonElement;
+  private btnRedo!: HTMLButtonElement;
+  private mpill!: HTMLElement;
+  private mled!: HTMLElement;
+  private mtext!: HTMLElement;
+
+  private pill!: HTMLButtonElement;
+  private ghosts: HTMLElement[] = [];
+  private popover!: HTMLElement;
+  private popI1!: HTMLInputElement;
+  private popL1!: HTMLElement;
+  private popL2!: HTMLElement;
+  private popI2!: HTMLInputElement;
+  private draftbar!: HTMLElement;
+  private draftText!: HTMLElement;
+  private draftUndoBtn!: HTMLButtonElement;
+  private draftFinishBtn!: HTMLButtonElement;
+
+  private jobcard!: HTMLElement;
+  private jobTitle!: HTMLElement;
+  private jobPct!: HTMLElement;
+  private jobBar!: HTMLElement;
+  private jobMeta!: HTMLElement;
+  private jobPauseBtn!: HTMLButtonElement;
+  private jobStopBtn!: HTMLButtonElement;
+
+  private panelSection: Section | null = null;
+  private liveHooks: Array<() => void> = [];
+
+  private draft: Draft | null = null;
+  private vertexSel: { itemId: string; index: number } | null = null;
+  private editor: EditorState | null = null;
+  private pillTarget: PillTarget | null = null;
+  private toolflyOpen = false;
+
+  private pointers = new Map<number, { x: number; y: number }>();
+  private gesture: Gesture | null = null;
+  private dragMoved = false;
+  private hoverScreen: Vec2 | null = null;
+  private hoverWorld: Vec2 | null = null;
+  private snapShown: SnapResult | null = null;
+  private viewDirty = false;
+
+  private lastSettings = { power: 30, speed: 3000, passes: 1 };
+  private job: JobState = { phase: 'idle', title: '', done: 0, total: 0, started: 0 };
+  private jobRaf = 0;
+  private hideTimer = 0;
+  private saveTimer = 0;
+  private wakeLock: { release(): Promise<void> } | null = null;
+  private connecting = false;
+  private pathCache = new Map<string, { segs: Seg[]; path: Path2D }>();
+  private segPathCache = new WeakMap<Seg[], Path2D>();
+  private textPathCache = new WeakMap<TextLayout, { fill: Path2D; stroke: Path2D }>();
+
+  constructor() {
+    this.hist = new UndoHistory<Doc>(this.loadDoc(), cloneDoc, docsEqual);
+  }
+
+  /** The current document (history present). Always access through this getter. */
+  get doc(): Doc {
+    return this.hist.present;
+  }
+
+  // ================================================================ init
+
+  init(): void {
+    this.canvas = byId<HTMLCanvasElement>('view');
+    const ctx = this.canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas 2D is not available');
+    this.ctx = ctx;
+    this.stage = byId('stage');
+    this.panel = byId('panel');
+    this.hintEl = byId('hint');
+    this.zoomLabel = byId('zoom-label');
+    this.paletteEl = byId('palette');
+    this.btnUndo = byId<HTMLButtonElement>('btn-undo');
+    this.btnRedo = byId<HTMLButtonElement>('btn-redo');
+    this.mpill = byId('mpill');
+    this.mled = byId('mled');
+    this.mtext = byId('mtext');
+
+    this.pill = byId<HTMLButtonElement>('pill');
+    const ghostPool = byId('ghosts');
+    for (let i = 0; i < 5; i++) {
+      const g = h('span', 'chip');
+      g.hidden = true;
+      ghostPool.append(g);
+      this.ghosts.push(g);
+    }
+    this.popover = byId('popover');
+    this.popI1 = byId<HTMLInputElement>('pop-i1');
+    this.popL1 = byId('pop-l1');
+    this.popL2 = byId('pop-l2');
+    this.popI2 = byId<HTMLInputElement>('pop-i2');
+    this.draftbar = byId('draftbar');
+    this.draftText = byId('draft-text');
+    this.draftUndoBtn = byId<HTMLButtonElement>('draft-undo');
+    this.draftFinishBtn = byId<HTMLButtonElement>('draft-finish');
+
+    this.jobcard = byId('jobcard');
+    this.jobTitle = byId('job-title');
+    this.jobPct = byId('job-pct');
+    this.jobBar = byId('job-bar');
+    this.jobMeta = byId('job-meta');
+    this.jobPauseBtn = byId<HTMLButtonElement>('job-pause');
+    this.jobStopBtn = byId<HTMLButtonElement>('job-stop');
+
+    // chrome
+    this.btnUndo.innerHTML = iconSvg('undo', 19);
+    this.btnRedo.innerHTML = iconSvg('redo', 19);
+    this.btnUndo.addEventListener('click', () => this.undo());
+    this.btnRedo.addEventListener('click', () => this.redo());
+    const btnMenu = document.getElementById('btn-menu');
+    if (btnMenu) {
+      btnMenu.innerHTML = iconSvg('menu', 19);
+      btnMenu.addEventListener('click', () => this.openProjectMenu());
+    }
+    const importInput = document.getElementById('import-input') as HTMLInputElement | null;
+    importInput?.addEventListener('change', () => {
+      const f = importInput.files?.[0];
+      importInput.value = '';
+      if (f) void this.importProjectFile(f);
+    });
+    document.querySelectorAll<HTMLButtonElement>('#tabs button').forEach((b) => {
+      b.addEventListener('click', () => this.setSection(b.dataset.section as Section));
+    });
+    this.mpill.addEventListener('click', () => this.setSection('laser'));
+
+    type ToolIcon = 'select' | 'polygon' | 'circle' | 'line' | 'square' | 'rect' | 'triangle' | 'text';
+    const TOOL_ICON: Record<Tool, ToolIcon> = {
+      select: 'select',
+      polygon: 'polygon',
+      circle: 'circle',
+      line: 'line',
+      square: 'square',
+      rect: 'rect',
+      triangle: 'triangle',
+      text: 'text',
+    };
+    this.paletteEl.querySelectorAll<HTMLButtonElement>('button[data-tool]').forEach((b) => {
+      const tool = b.dataset.tool as Tool;
+      const inFly = b.closest('#toolfly') !== null;
+      b.innerHTML =
+        iconSvg(TOOL_ICON[tool], 21) +
+        (inFly ? `<span>${tool === 'rect' ? 'Rectangle' : tool === 'square' ? 'Square' : 'Triangle'}</span>` : '');
+      b.addEventListener('click', () => this.setTool(tool));
+    });
+    const shapesBtn = document.getElementById('btn-shapes');
+    if (shapesBtn) {
+      shapesBtn.innerHTML = iconSvg('shapes', 21);
+      shapesBtn.addEventListener('click', () => this.toggleToolFly());
+    }
+    // clicking anywhere outside the palette closes the shapes menu
+    document.addEventListener(
+      'pointerdown',
+      (e) => {
+        if (this.toolflyOpen && !this.paletteEl.contains(e.target as Node)) this.closeToolFly();
+      },
+      true,
+    );
+    const snapBtn = byId<HTMLButtonElement>('btn-snap');
+    snapBtn.innerHTML = iconSvg('magnet', 20);
+    snapBtn.addEventListener('click', () => this.toggleSnap());
+
+    byId('zoom-in').addEventListener('click', () => this.zoomBy(1.25));
+    byId('zoom-out').addEventListener('click', () => this.zoomBy(0.8));
+    byId('zoom-fit').addEventListener('click', () => this.fitView());
+
+    // overlay widgets
+    this.pill.addEventListener('click', () => {
+      if (this.pillTarget) this.openEditor(this.pillTarget);
+    });
+    this.popI1.addEventListener('input', () => this.onEditorInput());
+    this.popI2.addEventListener('input', () => this.onEditorInput());
+    this.popI1.addEventListener('change', () => this.normalizeEditorFields());
+    this.popI2.addEventListener('change', () => this.normalizeEditorFields());
+    this.popover.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        e.stopPropagation();
+        this.applyEditor();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        this.cancelEditor();
+      }
+    });
+    for (const [inp, which] of [
+      [this.popI1, 1],
+      [this.popI2, 2],
+    ] as const) {
+      inp.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+          e.preventDefault();
+          e.stopPropagation();
+          this.nudgeEditor(which, e.key === 'ArrowUp' ? 1 : -1);
+        }
+      });
+    }
+    byId('pop-apply').addEventListener('click', () => this.applyEditor());
+    byId('pop-cancel').addEventListener('click', () => this.cancelEditor());
+    byId('pop-flip').addEventListener('click', () => this.toggleEditorSide());
+
+    this.draftUndoBtn.addEventListener('click', () => this.draftUndoPoint());
+    this.draftFinishBtn.addEventListener('click', () => this.draftFinish());
+    byId('draft-cancel').addEventListener('click', () => this.cancelDraft());
+
+    // job card
+    this.jobPauseBtn.addEventListener('click', () => this.togglePause());
+    this.jobStopBtn.addEventListener('click', () => this.stopJob());
+
+    // canvas
+    this.canvas.addEventListener('pointerdown', (e) => this.onPointerDown(e));
+    this.canvas.addEventListener('pointermove', (e) => this.onPointerMove(e));
+    this.canvas.addEventListener('pointerup', (e) => this.onPointerUp(e));
+    this.canvas.addEventListener('pointercancel', (e) => this.onPointerCancel(e));
+    this.canvas.addEventListener('pointerleave', () => {
+      if (!this.pointers.size) {
+        this.hoverWorld = null;
+        this.hoverScreen = null;
+        this.draw();
+      }
+    });
+    this.canvas.addEventListener(
+      'wheel',
+      (e) => {
+        e.preventDefault();
+        const p = this.localPoint(e);
+        this.view.zoomAt(p.x, p.y, Math.exp(-e.deltaY * 0.0014));
+        this.viewDirty = true;
+        this.clampView();
+        this.draw();
+      },
+      { passive: false },
+    );
+    this.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+    window.addEventListener('keydown', (e) => this.onKeyDown(e));
+    window.addEventListener('beforeunload', (e) => {
+      this.saveNow();
+      if (this.isBusy()) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    });
+    new ResizeObserver(() => this.onResize()).observe(this.stage);
+
+    this.fitView();
+    this.viewDirty = false;
+    this.updatePanel(true);
+    this.draw();
+  }
+
+  // ================================================================ helpers
+
+  selectedItem(): Item | null {
+    return this.selectedId ? (findItem(this.doc, this.selectedId) ?? null) : null;
+  }
+
+  itemAtWorld(p: Vec2): Item | null {
+    const tol = HIT_PX / this.view.scale;
+    for (let i = this.doc.items.length - 1; i >= 0; i--) {
+      const it = this.doc.items[i];
+      if (hitItemBody(it, p, tol)) return it;
+    }
+    return null;
+  }
+
+  snapRadius(): number {
+    return SNAP_PX / this.view.scale;
+  }
+
+  isBusy(): boolean {
+    return this.job.phase === 'running' || this.job.phase === 'paused';
+  }
+
+  panning(): boolean {
+    return !!this.gesture && this.gesture.type === 'pan' && this.dragMoved;
+  }
+
+  jobInfo(): JobInfo {
+    const layout = this.doc.layout;
+    const entries = layout.length;
+    const job = entries ? estimateJob(this.doc, 1000) : null;
+    const b = jobBounds(this.doc);
+    const s = this.doc.sheet;
+    const outside =
+      !!b && (b.minX < -0.01 || b.minY < -0.01 || b.maxX > s.w + 0.01 || b.maxY > s.h + 0.01);
+    return {
+      entries,
+      seconds: job?.seconds ?? 0,
+      w: b ? b.maxX - b.minX : 0,
+      h: b ? b.maxY - b.minY : 0,
+      empty: entries === 0,
+      outside,
+      entrySeconds: job?.entrySeconds ?? new Map(),
+    };
+  }
+
+  isOutsideSheet(item: Item): boolean {
+    const b = itemBBox(item);
+    const s = this.doc.sheet;
+    return b.minX < -0.01 || b.minY < -0.01 || b.maxX > s.w + 0.01 || b.maxY > s.h + 0.01;
+  }
+
+  private localPoint(e: PointerEvent | WheelEvent): Vec2 {
+    const r = this.canvas.getBoundingClientRect();
+    return { x: e.clientX - r.left, y: e.clientY - r.top };
+  }
+
+  private clampView(): void {
+    const s = this.doc.sheet;
+    this.view.clamp(s.w, s.h, this.stage.clientWidth, this.stage.clientHeight);
+  }
+
+  private fitView(): void {
+    const s = this.doc.sheet;
+    const cw = this.stage.clientWidth;
+    const ch = this.stage.clientHeight;
+    const compact = cw < 640;
+    // compact (phones): leave room for the floating tool palette above the sheet
+    this.view.fit(s.w, s.h, cw, ch, compact ? 30 : 54, compact ? 62 : 34, compact ? 16 : 24, compact ? 48 : 62);
+    this.viewDirty = false;
+    this.draw();
+  }
+
+  private zoomBy(factor: number): void {
+    this.view.zoomAt(this.stage.clientWidth / 2, this.stage.clientHeight / 2, factor);
+    this.viewDirty = true;
+    this.clampView();
+    this.draw();
+  }
+
+  private onResize(): void {
+    if (!this.viewDirty) this.fitView();
+    else {
+      this.clampView();
+      this.draw();
+    }
+  }
+
+  // ================================================================ history & persistence
+
+  private loadDoc(): Doc {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        const d = sanitizeDoc(JSON.parse(raw));
+        if (d) return d;
+      }
+    } catch {
+      /* storage unavailable or corrupt */
+    }
+    return newDoc();
+  }
+
+  private save(): void {
+    window.clearTimeout(this.saveTimer);
+    this.saveTimer = window.setTimeout(() => this.saveNow(), 250);
+  }
+
+  private saveNow(): void {
+    window.clearTimeout(this.saveTimer);
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(this.hist.present));
+    } catch {
+      /* storage may be full or blocked */
+    }
+  }
+
+  beginEdit(): void {
+    this.hist.begin();
+  }
+
+  commitEdit(): void {
+    if (this.hist.end()) this.save();
+    this.updateHistButtons();
+    this.refreshLive();
+  }
+
+  undo(): void {
+    if (this.dragGestureActive()) return;
+    if (this.editor) this.applyEditor();
+    if (!this.hist.undo()) return;
+    this.afterHistory();
+  }
+
+  redo(): void {
+    if (this.dragGestureActive()) return;
+    if (this.editor) this.applyEditor();
+    if (!this.hist.redo()) return;
+    this.afterHistory();
+  }
+
+  private dragGestureActive(): boolean {
+    return (
+      !!this.gesture &&
+      this.gesture.type !== 'pan' &&
+      this.gesture.type !== 'pinch'
+    );
+  }
+
+  private afterHistory(): void {
+    this.sanitizeSelection();
+    this.save();
+    this.updateHistButtons();
+    this.updatePanel(true);
+    this.draw();
+  }
+
+  private afterCommit(resetScroll = false): void {
+    this.sanitizeSelection();
+    this.save();
+    this.updateHistButtons();
+    this.updatePanel(resetScroll);
+    this.draw();
+  }
+
+  private sanitizeSelection(): void {
+    const doc = this.doc;
+    if (this.selectedId && !findItem(doc, this.selectedId)) this.selectedId = null;
+    if (this.vertexSel) {
+      const it = findItem(doc, this.vertexSel.itemId);
+      if (!it || it.kind !== 'polygon' || it.id !== this.selectedId || this.vertexSel.index >= it.points.length) {
+        this.vertexSel = null;
+      }
+    }
+    for (const id of [...this.layoutSelection]) {
+      if (!doc.layout.some((e) => e.id === id)) this.layoutSelection.delete(id);
+    }
+  }
+
+  // ================================================================ chrome / panel
+
+  onLive(fn: () => void): void {
+    this.liveHooks.push(fn);
+  }
+
+  refreshLive(): void {
+    for (const fn of this.liveHooks) fn();
+  }
+
+  updatePanel(resetScroll = false): void {
+    const prevSection = this.panelSection;
+    const st = this.panel.scrollTop;
+    this.liveHooks = [];
+    this.panel.replaceChildren(...renderPanel(this));
+    this.panelSection = this.section;
+    this.panel.scrollTop = resetScroll || prevSection !== this.section ? 0 : st;
+    this.updateChrome();
+    this.refreshLive();
+  }
+
+  private updateHistButtons(): void {
+    if (this.btnUndo) this.btnUndo.disabled = !this.hist.canUndo();
+    if (this.btnRedo) this.btnRedo.disabled = !this.hist.canRedo();
+  }
+
+  private updateChrome(): void {
+    document.querySelectorAll<HTMLButtonElement>('#tabs button').forEach((b) => {
+      b.classList.toggle('on', b.dataset.section === this.section);
+    });
+    this.paletteEl.hidden = this.section !== 'draw';
+    this.paletteEl.querySelectorAll<HTMLButtonElement>('button[data-tool]').forEach((b) => {
+      b.classList.toggle('on', b.dataset.tool === this.tool);
+    });
+    const shapesBtn = document.getElementById('btn-shapes');
+    if (shapesBtn) {
+      shapesBtn.classList.toggle('on', this.tool === 'square' || this.tool === 'rect' || this.tool === 'triangle');
+    }
+    const snapBtn = document.getElementById('btn-snap');
+    if (snapBtn) snapBtn.classList.toggle('on', this.snapEnabled);
+    this.hintEl.textContent = this.hintText();
+    this.updateHistButtons();
+  }
+
+  /** Open / close the little Square · Rectangle · Triangle menu next to the palette. */
+  toggleToolFly(): void {
+    this.toolflyOpen = !this.toolflyOpen;
+    const fly = document.getElementById('toolfly');
+    if (fly) fly.hidden = !this.toolflyOpen;
+  }
+
+  closeToolFly(): void {
+    if (!this.toolflyOpen) return;
+    this.toolflyOpen = false;
+    const fly = document.getElementById('toolfly');
+    if (fly) fly.hidden = true;
+  }
+
+  private hintText(): string {
+    const d = this.draft;
+    if (this.section === 'draw') {
+      if (this.tool === 'polygon') {
+        return d ? 'Tap to add a point · tap the first point to close' : 'Tap to place the first point';
+      }
+      if (this.tool === 'circle') return d ? 'Tap to set the radius' : 'Tap to place the centre';
+      if (this.tool === 'line') {
+        return d ? 'Tap the end point' : 'Tap to place the first point';
+      }
+      if (this.tool === 'text') return 'Tap the sheet to place text — then type in the inspector';
+      if (this.tool === 'square' || this.tool === 'rect' || this.tool === 'triangle') {
+        if (d && d.kind === 'shape') {
+          return d.shape === 'triangle'
+            ? 'Tap the other base corner'
+            : d.shape === 'square'
+              ? 'Tap to set the square’s size'
+              : 'Tap the opposite corner';
+        }
+        return this.tool === 'triangle' ? 'Tap to place the first base corner' : 'Tap to place the first corner';
+      }
+      return 'Drag to move · use the handles to reshape · drag empty space to pan';
+    }
+    if (this.section === 'layout') {
+      return this.doc.layout.length
+        ? 'Drag the grip to reorder · tick rows to set them together'
+        : 'Add shapes and patterns to compose the job';
+    }
+    return this.goMode
+      ? 'Tap the sheet to send the laser head there'
+      : 'Jog · zero the head on the sheet corner · plot';
+  }
+
+  setSection(s: Section): void {
+    if (this.section === s) return;
+    if (this.editor) this.applyEditor();
+    if (this.draft) {
+      this.draft = null;
+      this.snapShown = null;
+    }
+    this.section = s;
+    this.vertexSel = null;
+    this.goMode = false;
+    this.closeToolFly();
+    // ticked layout rows belong to Layout only; the selected shape itself persists
+    this.layoutSelection.clear();
+    this.updatePanel(true);
+    this.draw();
+  }
+
+  setTool(t: Tool): void {
+    this.closeToolFly();
+    if (this.tool === t) return;
+    if (this.editor) this.applyEditor();
+    this.draft = null;
+    this.tool = t;
+    this.vertexSel = null;
+    this.snapShown = null;
+    this.updateChrome();
+    this.draw();
+  }
+
+  toggleSnap(): void {
+    this.snapEnabled = !this.snapEnabled;
+    this.updateChrome();
+    this.draw();
+  }
+
+  selectItem(id: string | null): void {
+    if (this.selectedId === id) {
+      if (this.vertexSel) {
+        this.vertexSel = null;
+        this.draw();
+      }
+      return;
+    }
+    if (this.editor) this.applyEditor();
+    this.selectedId = id;
+    this.vertexSel = null;
+    this.updatePanel(true);
+    this.draw();
+  }
+
+  // ================================================================ document commands (draw)
+
+  loadExample(): void {
+    if (this.editor) this.cancelEditor();
+    this.draft = null;
+    this.tool = 'select';
+    this.selectedId = null;
+    this.vertexSel = null;
+    this.layoutSelection.clear();
+    this.hist.replace(demoDoc());
+    this.saveNow();
+    this.fitView();
+    this.updatePanel(true);
+    this.draw();
+    toast('Example loaded — Undo brings your sheet back', 'ok');
+  }
+
+  newSheet(): void {
+    if (this.editor) this.cancelEditor();
+    this.draft = null;
+    this.tool = 'select';
+    this.selectedId = null;
+    this.vertexSel = null;
+    this.layoutSelection.clear();
+    this.hist.replace(newDoc());
+    this.saveNow();
+    this.fitView();
+    this.updatePanel(true);
+    this.draw();
+  }
+
+  // ---- project files (export / import)
+
+  openProjectMenu(): void {
+    const body = h('div', 'menulist');
+    const row = (
+      icon: 'download' | 'upload' | 'star' | 'plus' | 'frame',
+      title: string,
+      sub: string,
+      fn: () => void,
+    ): HTMLElement => {
+      const b = h('button', 'menurow');
+      b.type = 'button';
+      b.dataset.close = '';
+      b.innerHTML = `${iconSvg(icon, 20)}<span><b></b><em></em></span>`;
+      b.querySelector('b')!.textContent = title;
+      b.querySelector('em')!.textContent = sub;
+      b.addEventListener('click', fn);
+      return b;
+    };
+    body.append(
+      row('download', 'Save project', 'Save the sheet and layout as a .json file', () => this.exportProject()),
+      row('frame', 'Export SVG…', 'Vector paths in mm — the layout job or the whole drawing', () => this.openSvgMenu()),
+      row('upload', 'Open project…', 'Open a saved project — Undo brings the current sheet back', () => this.pickImport()),
+      row('star', 'Load an example', 'A patterned circle, a patterned polygon and a four-row layout', () => this.loadExample()),
+      row('plus', 'New sheet', 'Start from an empty work area', () => this.newSheet()),
+    );
+    openDialog({ title: 'Project', body });
+  }
+
+  /** `YYYYMMDD-HHMM` local timestamp for exported file names. */
+  private stamp(): string {
+    const d = new Date();
+    const p2 = (n: number): string => String(n).padStart(2, '0');
+    return `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}`;
+  }
+
+  private downloadFile(filename: string, data: string, mime: string): void {
+    const blob = new Blob([data], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }
+
+  exportProject(): void {
+    const payload = {
+      format: 'loom-project',
+      version: 1,
+      savedAt: new Date().toISOString(),
+      doc: this.doc,
+    };
+    this.downloadFile(`loom-${this.stamp()}.json`, JSON.stringify(payload, null, 2), 'application/json');
+    toast('Project saved', 'ok');
+  }
+
+  /** "Export SVG…" chooser: the layout job (what the laser draws) or the whole drawing. */
+  openSvgMenu(): void {
+    const hasLayout = this.doc.layout.length > 0;
+    const jobRow = this.addMenuRow(
+      'download',
+      'Layout job',
+      hasLayout ? 'Exactly what the laser will draw — rows grouped, in mm' : 'Layout is empty — add rows first',
+      () => this.exportSvg('job'),
+    );
+    if (!hasLayout) jobRow.disabled = true;
+    const body = h('div', 'menulist');
+    body.append(
+      jobRow,
+      this.addMenuRow('shapes', 'Whole drawing', 'Every shape on the sheet as seen in Draw', () => this.exportSvg('drawing')),
+    );
+    openDialog({ title: 'Export SVG', body });
+  }
+
+  exportSvg(mode: 'job' | 'drawing'): void {
+    if (mode === 'job' && !this.doc.layout.length) {
+      toast('Nothing in the layout to export yet', 'info');
+      return;
+    }
+    if (mode === 'drawing' && !this.doc.items.length) {
+      toast('Nothing drawn yet to export', 'info');
+      return;
+    }
+    const svg = mode === 'job' ? jobSvg(this.doc) : drawingSvg(this.doc);
+    this.downloadFile(`loom-${mode}-${this.stamp()}.svg`, svg, 'image/svg+xml');
+    toast(mode === 'job' ? 'Layout job exported as SVG' : 'Drawing exported as SVG', 'ok');
+  }
+
+  pickImport(): void {
+    const input = document.getElementById('import-input') as HTMLInputElement | null;
+    if (!input) return;
+    input.value = '';
+    input.click();
+  }
+
+  async importProjectFile(file: File): Promise<void> {
+    if (file.size > 8_000_000) {
+      toast('That file is too large to be a Loom project', 'err');
+      return;
+    }
+    let raw: unknown;
+    try {
+      raw = JSON.parse(await file.text());
+    } catch {
+      toast('That file is not valid JSON', 'err');
+      return;
+    }
+    const maybeDoc =
+      raw && typeof raw === 'object' && 'doc' in (raw as Record<string, unknown>)
+        ? (raw as { doc: unknown }).doc
+        : raw;
+    const doc = sanitizeDoc(maybeDoc);
+    if (!doc) {
+      toast('That file does not contain a Loom project', 'err');
+      return;
+    }
+    this.editor = null;
+    this.draft = null;
+    this.vertexSel = null;
+    this.selectedId = null;
+    this.layoutSelection.clear();
+    this.goMode = false;
+    this.tool = 'select';
+    this.hist.replace(doc);
+    this.saveNow();
+    this.fitView();
+    this.updatePanel(true);
+    this.draw();
+    toast(
+      `Project opened — ${doc.items.length} shape${doc.items.length === 1 ? '' : 's'}, ${doc.layout.length} layout row${doc.layout.length === 1 ? '' : 's'}`,
+      'ok',
+    );
+  }
+
+  copySelected(): void {
+    const item = this.selectedItem();
+    if (!item) return;
+    this.clipboard = structuredClone(item);
+    toast(`Copied ${item.name}`, 'info');
+  }
+
+  cutSelected(): void {
+    const item = this.selectedItem();
+    if (!item) return;
+    this.clipboard = structuredClone(item);
+    if (this.editor) this.cancelEditor();
+    this.deleteSelected();
+    toast(`Cut ${item.name} — paste it anywhere with Ctrl+V`, 'info');
+  }
+
+  paste(): void {
+    const src = this.clipboard;
+    if (!src) return;
+    if (this.editor) this.applyEditor();
+    const out: { item: Item | null } = { item: null };
+    this.hist.commit((dr) => {
+      const n = ++dr.counters[src.kind];
+      const it = structuredClone(src);
+      it.id = newId();
+      it.name = `${kindLabel(src.kind)} ${n}`;
+      moveItem(it, 10, -10);
+      dr.items.push(it);
+      out.item = it;
+    });
+    if (out.item) {
+      this.tool = 'select';
+      this.selectedId = out.item.id;
+      this.vertexSel = null;
+      this.section = 'draw';
+      this.afterCommit(true);
+    }
+  }
+
+  duplicateSelected(): void {
+    const item = this.selectedItem();
+    if (!item) return;
+    if (this.editor) this.applyEditor();
+    const out: { item: Item | null } = { item: null };
+    this.hist.commit((dr) => {
+      const src = dr.items.find((i) => i.id === item.id);
+      if (!src) return;
+      const n = ++dr.counters[src.kind];
+      const it = structuredClone(src);
+      it.id = newId();
+      it.name = `${kindLabel(src.kind)} ${n}`;
+      moveItem(it, 10, -10);
+      const idx = dr.items.findIndex((i) => i.id === src.id);
+      dr.items.splice(idx + 1, 0, it);
+      out.item = it;
+    });
+    if (out.item) {
+      this.tool = 'select';
+      this.selectedId = out.item.id;
+      this.vertexSel = null;
+      this.afterCommit(true);
+    }
+  }
+
+  deleteSelected(): void {
+    const item = this.selectedItem();
+    if (!item) return;
+    if (this.editor) this.cancelEditor();
+    this.hist.commit((dr) => {
+      dr.items = dr.items.filter((i) => i.id !== item.id);
+      const removed = new Set(dr.layout.filter((e) => e.itemId === item.id).map((e) => e.id));
+      dr.layout = dr.layout.filter((e) => e.itemId !== item.id);
+      for (const id of removed) this.layoutSelection.delete(id);
+    });
+    this.selectedId = null;
+    this.vertexSel = null;
+    this.tool = 'select';
+    this.afterCommit(true);
+  }
+
+  setItemName(v: string): void {
+    const item = this.selectedItem();
+    if (!item) return;
+    this.hist.begin();
+    item.name = v.slice(0, 40);
+    this.refreshLive();
+  }
+
+  setItemColor(hex: string): void {
+    const item = this.selectedItem();
+    if (!item || !/^#[0-9a-fA-F]{6}$/.test(hex)) return;
+    this.hist.begin();
+    item.color = hex;
+    this.draw();
+  }
+
+  // ---- geometry inspector
+
+  editGeo(field: GeoField, raw: number): number {
+    const item = this.selectedItem();
+    if (!item || !Number.isFinite(raw)) return raw;
+    this.hist.begin();
+    let out = raw;
+    if (field === 'x') {
+      const b = itemBBox(item);
+      moveItem(item, raw - (item.kind === 'polygon' ? b.minX : b.cx), 0);
+    } else if (field === 'y') {
+      const b = itemBBox(item);
+      moveItem(item, 0, raw - (item.kind === 'polygon' ? b.minY : b.cy));
+    } else if (field === 'w' && item.kind === 'polygon') {
+      resizePolygon(item, Math.max(0.1, raw), itemBBox(item).h);
+      out = itemBBox(item).w;
+    } else if (field === 'h' && item.kind === 'polygon') {
+      resizePolygon(item, itemBBox(item).w, Math.max(0.1, raw));
+      out = itemBBox(item).h;
+    } else if (field === 'rot' && item.kind !== 'circle') {
+      const c = itemCenter(item);
+      rotateItem(item, c, normDeg(raw - item.rotation));
+      out = item.rotation;
+    } else if (field === 'r' && item.kind === 'circle') {
+      item.radius = clamp(raw, 0.5, 2000);
+      out = item.radius;
+    } else if (field === 'len' && item.kind === 'line') {
+      const cur = lineLength(item);
+      if (cur > 1e-6) scaleItem(item, itemCenter(item), clamp(Math.max(0.1, raw) / cur, 0.01, 100));
+      out = lineLength(item);
+    } else if (field === 'ang' && item.kind === 'line') {
+      rotateItem(item, itemCenter(item), normDeg(raw - lineAngle(item)));
+      out = lineAngle(item);
+    } else if (field === 'triang' && isEqui(item)) {
+      // base heading relative to the canvas: spin the triangle around its own centre
+      rotateItem(item, ringCentroid(item.points), normDeg(raw - baseAngle(item)));
+      out = baseAngle(item);
+    } else if (field === 'triside' && isEqui(item)) {
+      const side = baseSide(item);
+      if (side > 1e-6) scaleItem(item, ringCentroid(item.points), clamp(Math.max(0.5, raw), 1, 3000) / side);
+      out = baseSide(item);
+    } else if (field === 'tsize' && item.kind === 'text') {
+      item.fontSize = clamp(roundTo(raw, 1), TEXT_LIMITS.minSize, TEXT_LIMITS.maxSize);
+      out = item.fontSize;
+    } else if (field === 'track' && item.kind === 'text') {
+      item.tracking = clamp(roundTo(raw, 2), TEXT_LIMITS.minTracking, TEXT_LIMITS.maxTracking);
+      out = item.tracking;
+    } else if (field === 'lead' && item.kind === 'text') {
+      item.leading = clamp(roundTo(raw, 2), TEXT_LIMITS.minLeading, TEXT_LIMITS.maxLeading);
+      out = item.leading;
+    } else if (field === 'hatch' && item.kind === 'text') {
+      item.hatch = clamp(roundTo(raw, 2), TEXT_LIMITS.minHatch, TEXT_LIMITS.maxHatch);
+      out = item.hatch;
+    }
+    this.draw();
+    this.refreshLive();
+    return out;
+  }
+
+  // ---- text inspector
+
+  setTextContent(v: string): void {
+    const item = this.selectedItem();
+    if (!item || item.kind !== 'text') return;
+    const next = v.replace(/\r\n?/g, '\n').slice(0, TEXT_LIMITS.maxChars);
+    if (item.text === next) return;
+    this.hist.begin();
+    item.text = next;
+    this.draw();
+    this.refreshLive();
+  }
+
+  setTextFont(id: string): void {
+    const item = this.selectedItem();
+    if (!item || item.kind !== 'text' || !isFontId(id) || item.font === id) return;
+    if (this.editor) this.applyEditor();
+    this.hist.commit((dr) => {
+      const it = dr.items.find((i) => i.id === item.id);
+      if (!it) return;
+      it.font = id;
+      if (isStrokeFont(id)) it.textStyle = 'outline';
+    });
+    this.afterCommit(false);
+  }
+
+  setTextStyle(style: TextStyle): void {
+    const item = this.selectedItem();
+    if (!item || item.kind !== 'text' || isStrokeFont(item.font)) return;
+    if (textStyleOf(item) === style) return;
+    this.hist.commit((dr) => {
+      const it = dr.items.find((i) => i.id === item.id);
+      if (!it || isStrokeFont(it.font)) return;
+      it.textStyle = style === 'fill' ? 'fill' : 'outline';
+    });
+    this.afterCommit(false);
+  }
+
+  /** Line alignment (left / centre / right) relative to the text anchor. */
+  setTextAlign(align: TextAlign): void {
+    const item = this.selectedItem();
+    if (!item || item.kind !== 'text' || (item.textAlign ?? 'left') === align) return;
+    this.hist.begin();
+    item.textAlign = align;
+    this.draw();
+    this.refreshLive();
+  }
+
+  /** Hatch line direction in the text frame: 0 horizontal, 90 vertical, 45 diagonal. */
+  setHatchAngle(deg: number): void {
+    const item = this.selectedItem();
+    if (!item || item.kind !== 'text') return;
+    const v = deg === 45 || deg === 90 ? deg : 0;
+    if ((item.hatchAngle ?? 0) === v) return;
+    this.hist.begin();
+    item.hatchAngle = v;
+    this.draw();
+    this.refreshLive();
+  }
+
+  // ---- pattern inspector
+
+  togglePattern(on: boolean): void {
+    const item = this.selectedItem();
+    if (!item || !canFill(item) || on === !!item.pattern) return;
+    if (this.editor) this.applyEditor();
+    this.hist.commit((dr) => {
+      const it = dr.items.find((i) => i.id === item.id);
+      if (!it) return;
+      if (on) it.pattern = defaultPattern();
+      else {
+        it.pattern = null;
+        const removed = dr.layout.filter((e) => e.itemId === it.id && e.op === 'pattern').map((e) => e.id);
+        dr.layout = dr.layout.filter((e) => !(e.itemId === it.id && e.op === 'pattern'));
+        for (const id of removed) this.layoutSelection.delete(id);
+      }
+    });
+    this.afterCommit(true);
+  }
+
+  private patternTouched(): void {
+    this.draw();
+    this.refreshLive();
+  }
+
+  setPatternField(field: PatternField, raw: number): number {
+    const item = this.selectedItem();
+    const p = item?.pattern;
+    if (!item || !p || !Number.isFinite(raw)) return raw;
+    this.hist.begin();
+    if (field === 'n') {
+      // the slider stops at 400, typing may go well beyond it (up to 10000 strings)
+      const n = clamp(Math.round(raw), 3, 10000);
+      p.n = n;
+      this.patternTouched();
+      return n;
+    }
+    if (field === 't') {
+      let t = clamp(raw, 0, 999);
+      if (!p.float) t = Math.round(t);
+      p.t = t;
+      this.patternTouched();
+      return t;
+    }
+    if (field === 'rotate') {
+      const d = clamp(raw, 0, 360);
+      p.phase = d / 360;
+      this.patternTouched();
+      return Math.round(d);
+    }
+    // positive bloats the frame outward, negative insets it
+    const m = clamp(roundTo(raw, 1), -5, 5);
+    p.margin = m;
+    this.patternTouched();
+    return m;
+  }
+
+  setPatternFloat(on: boolean): void {
+    const item = this.selectedItem();
+    const p = item?.pattern;
+    if (!item || !p || p.float === on) return;
+    this.hist.commit((dr) => {
+      const it = dr.items.find((i) => i.id === item.id);
+      const pp = it?.pattern;
+      if (!pp) return;
+      pp.float = on;
+      if (!on) pp.t = clamp(Math.round(pp.t), 0, 999);
+    });
+    this.afterCommit(true);
+  }
+
+  // ================================================================ draft tools
+
+  private createSnap(raw: Vec2): { p: Vec2; snap: SnapResult | null } {
+    if (!this.snapEnabled) return { p: raw, snap: null };
+    const s = findSnap(this.doc, raw, this.snapRadius(), {});
+    return { p: s ? s.p : raw, snap: s };
+  }
+
+  private closeCandidate(screen: Vec2): boolean {
+    const d = this.draft;
+    if (!d || d.kind !== 'polygon' || d.points.length < 3) return false;
+    const s = this.view.toScreen(d.points[0].x, d.points[0].y);
+    return Math.hypot(s.x - screen.x, s.y - screen.y) <= SNAP_PX + 2;
+  }
+
+  private creationTap(world: Vec2, screen: Vec2): void {
+    const sn = this.createSnap(world).p;
+    if (this.tool === 'polygon') {
+      const d = this.draft;
+      if (!d) {
+        this.vertexSel = null;
+        this.draft = { kind: 'polygon', points: [sn] };
+      } else if (d.kind === 'polygon') {
+        if (this.closeCandidate(screen)) {
+          this.finishPolygon();
+          return;
+        }
+        const last = d.points[d.points.length - 1];
+        if (dist(last, sn) >= 0.2) d.points.push(sn);
+      }
+    } else if (this.tool === 'circle') {
+      const d = this.draft;
+      if (!d) {
+        this.vertexSel = null;
+        this.draft = { kind: 'circle', center: sn, radius: null };
+      } else if (d.kind === 'circle') {
+        const r = dist(d.center, sn);
+        if (r >= 1) {
+          this.finishCircle(r);
+          return;
+        }
+      }
+    } else if (this.tool === 'line') {
+      const d = this.draft;
+      if (!d) {
+        this.vertexSel = null;
+        this.draft = { kind: 'line', points: [sn] };
+      } else if (d.kind === 'line' && d.points.length === 1) {
+        if (dist(d.points[0], sn) >= 0.2) {
+          d.points.push(sn);
+          this.finishLine();
+          return;
+        }
+      }
+    } else if (this.tool === 'square' || this.tool === 'rect' || this.tool === 'triangle') {
+      const d = this.draft;
+      if (!d) {
+        this.vertexSel = null;
+        this.draft = { kind: 'shape', shape: this.tool, start: sn };
+      } else if (d.kind === 'shape') {
+        const pts = shapePreview(d.shape, d.start, sn);
+        if (pts) {
+          this.finishPolygonPoints(pts, d.shape === 'triangle');
+          return;
+        }
+      }
+    } else if (this.tool === 'text') {
+      this.createTextItem(sn);
+      return;
+    }
+    this.draw();
+  }
+
+  /** Text tool: tap places a text item at the tapped anchor and focuses the text field. */
+  private createTextItem(at: Vec2): void {
+    const out: { item: Item | null } = { item: null };
+    this.hist.commit((dr) => {
+      const n = ++dr.counters.text;
+      const item: Item = {
+        id: newId(),
+        kind: 'text',
+        name: `Text ${n}`,
+        color: paletteColor(dr.items.length),
+        points: [{ x: at.x, y: at.y }],
+        rotation: 0,
+        pattern: null,
+        text: 'Text',
+        font: TEXT_DEFAULTS.font,
+        fontSize: TEXT_DEFAULTS.size,
+        tracking: TEXT_DEFAULTS.tracking,
+        leading: TEXT_DEFAULTS.leading,
+        textStyle: TEXT_DEFAULTS.style,
+        hatch: TEXT_DEFAULTS.hatch,
+        textAlign: TEXT_DEFAULTS.align,
+        hatchAngle: TEXT_DEFAULTS.hatchAngle,
+      };
+      dr.items.push(item);
+      out.item = item;
+    });
+    if (out.item) {
+      this.finalizeNewItem(out.item);
+      const inp = this.panel.querySelector<HTMLTextAreaElement>('textarea[data-text-content]');
+      if (inp) {
+        inp.focus();
+        inp.select();
+      }
+    }
+  }
+
+  private draftFinish(): void {
+    const d = this.draft;
+    if (!d) return;
+    if (d.kind === 'polygon') this.finishPolygon();
+    else if (d.kind === 'line') this.finishLine();
+  }
+
+  private draftUndoPoint(): void {
+    const d = this.draft;
+    if (!d) return;
+    if (d.kind === 'polygon') {
+      d.points.pop();
+      if (!d.points.length) this.draft = null;
+    } else if (d.kind === 'line') {
+      d.points.pop();
+      if (!d.points.length) this.draft = null;
+    } else {
+      this.draft = null;
+    }
+    this.draw();
+  }
+
+  cancelDraft(): void {
+    if (!this.draft) return;
+    this.draft = null;
+    this.snapShown = null;
+    this.draw();
+  }
+
+  private finalizeNewItem(item: Item): void {
+    this.draft = null;
+    this.editor = null;
+    this.snapShown = null;
+    this.tool = 'select';
+    this.selectedId = item.id;
+    this.vertexSel = null;
+    this.afterCommit(true);
+  }
+
+  private finishPolygon(): void {
+    const d = this.draft;
+    if (!d || d.kind !== 'polygon' || d.points.length < 3) {
+      toast('A polygon needs at least three points', 'err');
+      return;
+    }
+    if (Math.abs(signedArea(d.points)) < 0.5) {
+      toast('That outline is too small', 'err');
+      return;
+    }
+    this.finishPolygonPoints(d.points);
+  }
+
+  /** Finish any polygon (hand-drawn or a premade Square / Rectangle / Triangle). */
+  private finishPolygonPoints(points: Vec2[], equi = false): void {
+    const out: { item: Item | null } = { item: null };
+    this.hist.commit((dr) => {
+      const n = ++dr.counters.polygon;
+      const item: Item = {
+        id: newId(),
+        kind: 'polygon',
+        name: `Polygon ${n}`,
+        color: paletteColor(dr.items.length),
+        points: points.map((p) => ({ x: p.x, y: p.y })),
+        rotation: 0,
+        pattern: null,
+        ...(equi ? { equi: true } : {}),
+      };
+      dr.items.push(item);
+      out.item = item;
+    });
+    if (out.item) this.finalizeNewItem(out.item);
+  }
+
+  private finishLine(): void {
+    const d = this.draft;
+    if (!d || d.kind !== 'line' || d.points.length < 2) return;
+    if (dist(d.points[0], d.points[1]) < 0.2) {
+      toast('That line is too short', 'err');
+      return;
+    }
+    const out: { item: Item | null } = { item: null };
+    this.hist.commit((dr) => {
+      const n = ++dr.counters.line;
+      const item: Item = {
+        id: newId(),
+        kind: 'line',
+        name: `Line ${n}`,
+        color: paletteColor(dr.items.length),
+        points: d.points.map((p) => ({ ...p })),
+        rotation: 0,
+        pattern: null,
+      };
+      dr.items.push(item);
+      out.item = item;
+    });
+    if (out.item) this.finalizeNewItem(out.item);
+  }
+
+  private finishCircle(radius: number): void {
+    const d = this.draft;
+    if (!d || d.kind !== 'circle') return;
+    const out: { item: Item | null } = { item: null };
+    this.hist.commit((dr) => {
+      const n = ++dr.counters.circle;
+      const item: Item = {
+        id: newId(),
+        kind: 'circle',
+        name: `Circle ${n}`,
+        color: paletteColor(dr.items.length),
+        points: [{ x: d.center.x, y: d.center.y }],
+        radius: Math.max(1, radius),
+        rotation: 0,
+        pattern: null,
+      };
+      dr.items.push(item);
+      out.item = item;
+    });
+    if (out.item) this.finalizeNewItem(out.item);
+  }
+
+  // ================================================================ segment editing popover
+
+  private segInfo(target: PillTarget): {
+    pointIndex: number;
+    prevPoint: Vec2;
+    zPoint: Vec2 | null;
+    side: 1 | -1;
+    len: number;
+    ang: number;
+    basePoints: Vec2[];
+    anchor: Vec2;
+    first: boolean;
+  } | null {
+    let z: Vec2 | null;
+    let b: Vec2;
+    let c: Vec2;
+    let idx: number;
+    let pts: Vec2[];
+    if (target.type === 'draft') {
+      const d = this.draft;
+      if (!d || (d.kind !== 'polygon' && d.kind !== 'line') || d.points.length < 2) return null;
+      idx = d.points.length - 1;
+      pts = d.points;
+      b = pts[idx - 1];
+      c = pts[idx];
+      z = idx >= 2 ? pts[idx - 2] : null;
+    } else {
+      if (target.type !== 'vertex') return null;
+      const item = findItem(this.doc, target.itemId);
+      if (!item || item.kind !== 'polygon') return null;
+      const n = item.points.length;
+      const i = target.index;
+      if (i < 0 || i >= n || n < 3) return null;
+      idx = i;
+      pts = item.points;
+      b = pts[(i - 1 + n) % n];
+      c = pts[i];
+      z = pts[(i - 2 + n) % n];
+    }
+    const info = segmentInfo(z ? { ...z } : null, b, c);
+    let side: 1 | -1 = 1;
+    if (z) side = normDeg(angleOf(b, c) - angleOf(z, b)) < 0 ? -1 : 1;
+    return {
+      pointIndex: idx,
+      prevPoint: { ...b },
+      zPoint: z ? { ...z } : null,
+      side,
+      len: info.len,
+      ang: info.ang,
+      basePoints: pts.map((p) => ({ ...p })),
+      anchor: midOf(b, c),
+      first: info.first,
+    };
+  }
+
+  private openEditor(target: PillTarget): void {
+    if (this.editor) this.applyEditor();
+    const flip = document.getElementById('pop-flip');
+    if (target.type === 'equi') {
+      const item = findItem(this.doc, target.itemId);
+      if (!item || !isEqui(item)) return;
+      this.hist.begin();
+      this.editor = {
+        target,
+        pointIndex: -1,
+        prevPoint: { ...item.points[0] },
+        zPoint: null,
+        side: 1,
+        basePoints: item.points.map((p) => ({ ...p })),
+        len: baseSide(item),
+        ang: baseAngle(item),
+        first: false,
+        anchor: midOf(item.points[0], item.points[1]),
+      };
+      this.popL1.textContent = 'Side';
+      this.popL2.textContent = 'Base angle';
+      if (flip) flip.hidden = true;
+      this.popI1.value = fmtNum(baseSide(item), 1);
+      this.popI2.value = fmtNum(baseAngle(item), 1);
+      this.draw();
+      this.popI1.focus();
+      this.popI1.select();
+      return;
+    }
+    const info = this.segInfo(target);
+    if (!info) return;
+    if (target.type === 'vertex') this.hist.begin();
+    else if (this.draft) this.hist.end(); // drafts are not part of history
+    this.editor = {
+      target,
+      pointIndex: info.pointIndex,
+      prevPoint: info.prevPoint,
+      zPoint: info.zPoint,
+      side: info.side,
+      basePoints: info.basePoints,
+      len: info.len,
+      ang: info.ang,
+      first: info.first,
+      anchor: info.anchor,
+    };
+    this.popL1.textContent = 'Length';
+    this.popL2.textContent = info.first ? 'Angle from +X' : 'Angle';
+    if (flip) flip.hidden = info.first;
+    this.popI1.value = fmtNum(info.len, 1);
+    this.popI2.value = fmtNum(info.ang, 1);
+    this.draw();
+    this.popI1.focus();
+    this.popI1.select();
+  }
+
+  private onEditorInput(): void {
+    const ed = this.editor;
+    if (!ed) return;
+    const tri = ed.target.type === 'equi';
+    const l = evalNumeric(this.popI1.value);
+    if (l !== null) ed.len = Math.max(tri ? 0.5 : 0.1, l);
+    const a = evalNumeric(this.popI2.value);
+    if (a !== null) ed.ang = tri || ed.first ? normDeg(a) : clamp(a, 0, 180);
+    this.applyEditorValues();
+  }
+
+  /** ArrowUp / ArrowDown inside the pill editor: length or angle by 1. */
+  private nudgeEditor(which: 1 | 2, dir: number): void {
+    const ed = this.editor;
+    if (!ed) return;
+    const tri = ed.target.type === 'equi';
+    if (which === 1) ed.len = Math.max(tri ? 0.5 : 0.1, ed.len + dir);
+    else ed.ang = tri || ed.first ? normDeg(ed.ang + dir) : clamp(ed.ang + dir, 0, 180);
+    this.popI1.value = fmtNum(ed.len, 1);
+    this.popI2.value = fmtNum(ed.ang, 1);
+    this.applyEditorValues();
+  }
+
+  /** Flip which side of the previous segment the angle is measured on. */
+  toggleEditorSide(): void {
+    const ed = this.editor;
+    if (!ed || ed.first || ed.target.type === 'equi') return;
+    ed.side = ed.side === 1 ? -1 : 1;
+    this.applyEditorValues();
+  }
+
+  private normalizeEditorFields(): void {
+    const ed = this.editor;
+    if (!ed) return;
+    this.popI1.value = fmtNum(ed.len, 1);
+    this.popI2.value = fmtNum(ed.ang, 1);
+  }
+
+  private applyEditorValues(): void {
+    const ed = this.editor;
+    if (!ed) return;
+    if (ed.target.type === 'equi') {
+      // triangle tool: side + base heading relative to the canvas, spun around its own centre
+      const item = findItem(this.doc, ed.target.itemId);
+      if (!item || !isEqui(item)) return;
+      const base = ed.basePoints;
+      const piv = ringCentroid(base);
+      const baseAng = angleOf(base[0], base[1]);
+      const baseLen = dist(base[0], base[1]);
+      const turn = normDeg(ed.ang - baseAng);
+      const k = baseLen > 1e-6 ? ed.len / baseLen : 1;
+      item.points = base.map((p) => {
+        const r = rotateAround(p, piv, turn);
+        return { x: piv.x + (r.x - piv.x) * k, y: piv.y + (r.y - piv.y) * k };
+      });
+      this.draw();
+      this.refreshLive();
+      return;
+    }
+    let p: Vec2;
+    if (ed.first || !ed.zPoint) {
+      p = polar(ed.prevPoint, ed.ang, ed.len);
+    } else {
+      // smaller angle on the chosen side: direction = beta ± angle, beta = B→Z
+      const beta = angleOf(ed.prevPoint, ed.zPoint);
+      p = polar(ed.prevPoint, beta - ed.side * ed.ang, ed.len);
+    }
+    if (ed.target.type === 'draft') {
+      const d = this.draft;
+      if (d && (d.kind === 'polygon' || d.kind === 'line') && d.points[ed.pointIndex]) {
+        d.points[ed.pointIndex] = p;
+      }
+    } else {
+      const item = findItem(this.doc, ed.target.itemId);
+      if (item && item.points[ed.pointIndex]) item.points[ed.pointIndex] = p;
+    }
+    this.draw();
+    this.refreshLive();
+  }
+
+  private applyEditor(): void {
+    if (!this.editor) return;
+    this.hist.end();
+    this.editor = null;
+    this.normalizeEditorFields();
+    this.refreshLive();
+    this.updateHistButtons();
+    this.save();
+    this.draw();
+  }
+
+  private cancelEditor(): void {
+    const ed = this.editor;
+    if (!ed) return;
+    if (ed.target.type === 'draft') {
+      const d = this.draft;
+      if (d && (d.kind === 'polygon' || d.kind === 'line')) d.points = ed.basePoints;
+    } else {
+      const item = findItem(this.doc, ed.target.itemId);
+      if (item) item.points = ed.basePoints;
+    }
+    this.hist.end();
+    this.editor = null;
+    this.refreshLive();
+    this.updateHistButtons();
+    this.draw();
+  }
+
+  // ================================================================ handles & gestures
+
+  private getHandles(item: Item): Handle[] {
+    const hs: Handle[] = [];
+    const b = itemBBox(item);
+    if (item.kind === 'polygon' || item.kind === 'line') {
+      item.points.forEach((p, i) => hs.push({ kind: 'vertex', p, index: i }));
+    } else if (item.kind === 'circle') {
+      const c = item.points[0] ?? { x: 0, y: 0 };
+      hs.push({ kind: 'radius', p: { x: c.x + Math.max(0.5, item.radius ?? 1), y: c.y }, index: 0 });
+    }
+    const corners: Array<{ key: Corner; p: Vec2 }> = [
+      { key: 'sw', p: { x: b.minX, y: b.minY } },
+      { key: 'se', p: { x: b.maxX, y: b.minY } },
+      { key: 'ne', p: { x: b.maxX, y: b.maxY } },
+      { key: 'nw', p: { x: b.minX, y: b.maxY } },
+    ];
+    const tolW = 6 / this.view.scale;
+    for (const c of corners) {
+      if (item.kind !== 'circle' && item.points.some((p) => dist(p, c.p) <= tolW)) continue;
+      hs.push({ kind: 'scale', p: c.p, index: 0, corner: c.key });
+    }
+    if (item.kind !== 'circle') {
+      hs.push({ kind: 'rotate', p: { x: b.cx, y: b.maxY + ROTATE_OFFSET_PX / this.view.scale }, index: 0 });
+    }
+    return hs;
+  }
+
+  private handleAt(screen: Vec2): Handle | null {
+    const item = this.selectedItem();
+    if (!item) return null;
+    let best: Handle | null = null;
+    let bestScore = Infinity;
+    for (const hd of this.getHandles(item)) {
+      const s = this.view.toScreen(hd.p.x, hd.p.y);
+      const d = Math.hypot(screen.x - s.x, screen.y - s.y);
+      const reach = hd.kind === 'rotate' ? 15 : hd.kind === 'vertex' || hd.kind === 'radius' ? 13 : 12;
+      if (d > reach) continue;
+      const score = d - (hd.kind === 'vertex' || hd.kind === 'radius' ? 4 : hd.kind === 'rotate' ? 2 : 0);
+      if (score < bestScore) {
+        bestScore = score;
+        best = hd;
+      }
+    }
+    return best;
+  }
+
+  private beginMoveGesture(itemId: string, gb: GestureBase): void {
+    const item = findItem(this.doc, itemId);
+    if (!item) return;
+    this.hist.begin();
+    const base = structuredClone(item);
+    // grabbed point: the item's point of interest nearest to the pointer
+    const pois = movePois(base);
+    let grabIndex = -1;
+    let bestD = this.snapRadius();
+    for (let i = 0; i < pois.length; i++) {
+      const d = dist(gb.downWorld, pois[i].p);
+      if (d <= bestD) {
+        bestD = d;
+        grabIndex = i;
+      }
+    }
+    this.gesture = { type: 'move', pid: gb.pid, downScreen: gb.downScreen, downWorld: gb.downWorld, itemId, base, grabIndex };
+    this.draw();
+  }
+
+  private beginHandleGesture(hd: Handle, gb: GestureBase): void {
+    const item = this.selectedItem();
+    if (!item) return;
+    const b = itemBBox(item);
+    if (hd.kind === 'vertex') {
+      this.vertexSel = null;
+      this.hist.begin();
+      this.gesture = { type: 'vertex', pid: gb.pid, downScreen: gb.downScreen, downWorld: gb.downWorld, itemId: item.id, index: hd.index, base: structuredClone(item) };
+    } else if (hd.kind === 'radius') {
+      this.hist.begin();
+      this.gesture = { type: 'radius', pid: gb.pid, downScreen: gb.downScreen, downWorld: gb.downWorld, itemId: item.id, base: structuredClone(item) };
+    } else if (hd.kind === 'scale') {
+      const key = hd.corner ?? 'se';
+      const anchor: Vec2 =
+        key === 'sw' ? { x: b.maxX, y: b.maxY } : key === 'se' ? { x: b.minX, y: b.maxY } : key === 'ne' ? { x: b.minX, y: b.minY } : { x: b.maxX, y: b.minY };
+      const corner: Vec2 = {
+        x: key === 'sw' || key === 'nw' ? b.minX : b.maxX,
+        y: key === 'sw' || key === 'se' ? b.minY : b.maxY,
+      };
+      this.hist.begin();
+      this.gesture = { type: 'scale', pid: gb.pid, downScreen: gb.downScreen, downWorld: gb.downWorld, itemId: item.id, base: structuredClone(item), anchor, corner, cornerKey: key };
+    } else {
+      const pivot = { x: b.cx, y: b.cy };
+      const startAngle = deg(Math.atan2(gb.downWorld.y - pivot.y, gb.downWorld.x - pivot.x));
+      this.hist.begin();
+      this.gesture = { type: 'rotate', pid: gb.pid, downScreen: gb.downScreen, downWorld: gb.downWorld, itemId: item.id, base: structuredClone(item), pivot, startAngle, baseRot: item.rotation };
+    }
+    this.draw();
+  }
+
+  private endDragGesture(): void {
+    this.hist.end();
+    this.gesture = null;
+    this.snapShown = null;
+    this.refreshLive();
+    this.updateHistButtons();
+    this.save();
+    this.draw();
+  }
+
+  private onPointerDown(e: PointerEvent): void {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    const s = this.localPoint(e);
+    this.hoverScreen = s;
+    this.hoverWorld = this.view.toWorld(s.x, s.y);
+    try {
+      this.canvas.setPointerCapture(e.pointerId);
+    } catch {
+      /* synthetic pointer */
+    }
+    if (this.editor) {
+      this.applyEditor();
+      return;
+    }
+    this.pointers.set(e.pointerId, s);
+    if (this.pointers.size > 2) return;
+
+    if (this.pointers.size === 1) {
+      this.dragMoved = false;
+      const gb: GestureBase = { pid: e.pointerId, downScreen: s, downWorld: this.hoverWorld };
+      if (this.section === 'draw' && this.tool === 'select' && !this.draft) {
+        const hd = this.selectedId ? this.handleAt(s) : null;
+        if (hd) {
+          this.beginHandleGesture(hd, gb);
+          return;
+        }
+        const item = this.itemAtWorld(this.hoverWorld);
+        if (item) {
+          if (this.selectedId !== item.id) this.selectItem(item.id);
+          this.beginMoveGesture(item.id, gb);
+          return;
+        }
+      }
+      this.gesture = { type: 'pan', ...gb, sx: s.x, sy: s.y, tx: this.view.tx, ty: this.view.ty };
+      return;
+    }
+
+    // second pointer -> pinch
+    if (this.gesture) {
+      if (this.gesture.type === 'pan' || this.gesture.type === 'pinch') this.gesture = null;
+      else this.endDragGesture();
+    }
+    const [a, b] = [...this.pointers.values()];
+    const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+    const w = this.view.toWorld(mid.x, mid.y);
+    this.gesture = {
+      type: 'pinch',
+      d0: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)),
+      scale0: this.view.scale,
+      wx: w.x,
+      wy: w.y,
+    };
+  }
+
+  private onPointerMove(e: PointerEvent): void {
+    const s = this.localPoint(e);
+    this.hoverScreen = s;
+    this.hoverWorld = this.view.toWorld(s.x, s.y);
+    const prev = this.pointers.get(e.pointerId);
+    if (!prev) {
+      if (!this.gesture) {
+        this.updateCursor();
+        if (this.section === 'draw' && !this.editor && (this.draft || this.tool !== 'select')) this.draw();
+      }
+      return;
+    }
+    this.pointers.set(e.pointerId, s);
+    const g = this.gesture;
+    if (!g) return;
+
+    if (g.type === 'pinch') {
+      if (this.pointers.size < 2) return;
+      const [a, b] = [...this.pointers.values()];
+      const d = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y));
+      const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+      this.view.scale = clamp(g.scale0 * (d / g.d0), 0.12, 24);
+      this.view.tx = mid.x - g.wx * this.view.scale;
+      this.view.ty = mid.y + g.wy * this.view.scale;
+      this.viewDirty = true;
+      this.clampView();
+      this.draw();
+      return;
+    }
+    if (g.pid !== e.pointerId) return;
+    if (Math.hypot(s.x - g.downScreen.x, s.y - g.downScreen.y) > DRAG_PX) this.dragMoved = true;
+
+    if (g.type === 'pan') {
+      if (!this.dragMoved) return;
+      this.view.tx = g.tx + (s.x - g.sx);
+      this.view.ty = g.ty + (s.y - g.sy);
+      this.viewDirty = true;
+      this.clampView();
+      this.draw();
+      return;
+    }
+
+    const w = this.hoverWorld;
+    if (g.type === 'move') {
+      const item = findItem(this.doc, g.itemId);
+      if (!item) return;
+      const raw = sub(w, g.downWorld);
+      // every point of interest of the moving shape can catch corners, centres
+      // and edges of the rest of the drawing (the grabbed point also catches the mm grid)
+      const snapRes = this.snapEnabled
+        ? snapMove(this.doc, g.base, raw, this.snapRadius(), g.grabIndex, true)
+        : { delta: raw, snap: null };
+      this.snapShown = snapRes.snap;
+      const m = structuredClone(g.base);
+      moveItem(m, snapRes.delta.x, snapRes.delta.y);
+      item.points = m.points;
+    } else if (g.type === 'vertex') {
+      const item = findItem(this.doc, g.itemId);
+      if (!item || !item.points[g.index]) return;
+      let p = w;
+      let snap: SnapResult | null = null;
+      if (this.snapEnabled) {
+        snap = findSnap(this.doc, w, this.snapRadius(), {
+          excludeEdgesOf: g.itemId,
+          skipCorner: { itemId: g.itemId, index: g.index },
+        });
+        if (snap) p = snap.p;
+      }
+      item.points[g.index] = p;
+      this.snapShown = snap && snap.kind !== 'grid' ? snap : null;
+    } else if (g.type === 'radius') {
+      const item = findItem(this.doc, g.itemId);
+      if (!item || item.kind !== 'circle' || !item.points[0]) return;
+      let p = w;
+      let snap: SnapResult | null = null;
+      if (this.snapEnabled) {
+        snap = findSnap(this.doc, w, this.snapRadius(), { excludeItemId: g.itemId });
+        if (snap) p = snap.p;
+      }
+      item.radius = Math.max(0.5, dist(item.points[0], p));
+      this.snapShown = snap && snap.kind !== 'grid' ? snap : null;
+    } else if (g.type === 'scale') {
+      const item = findItem(this.doc, g.itemId);
+      if (!item) return;
+      const baseV = sub(g.corner, g.anchor);
+      const curV = sub(w, g.anchor);
+      const denom = Math.max(1e-6, baseV.x * baseV.x + baseV.y * baseV.y);
+      const k = clamp((curV.x * baseV.x + curV.y * baseV.y) / denom, 0.02, 100);
+      const m = structuredClone(g.base);
+      scaleItem(m, g.anchor, k);
+      item.points = m.points;
+      if (m.radius !== undefined) item.radius = m.radius;
+      if (m.fontSize !== undefined) item.fontSize = m.fontSize;
+      if (m.tracking !== undefined) item.tracking = m.tracking;
+      this.snapShown = null;
+    } else if (g.type === 'rotate') {
+      const item = findItem(this.doc, g.itemId);
+      if (!item) return;
+      const a = deg(Math.atan2(w.y - g.pivot.y, w.x - g.pivot.x));
+      let delta = a - g.startAngle;
+      if (this.snapEnabled) {
+        const target = Math.round((g.baseRot + delta) / 15) * 15;
+        delta = target - g.baseRot;
+      }
+      const m = structuredClone(g.base);
+      rotateItem(m, g.pivot, delta);
+      item.points = m.points;
+      item.rotation = m.rotation;
+      this.snapShown = null;
+    }
+    this.draw();
+    this.refreshLive();
+  }
+
+  private onPointerUp(e: PointerEvent): void {
+    const had = this.pointers.has(e.pointerId);
+    this.pointers.delete(e.pointerId);
+    const g = this.gesture;
+    if (!g) return;
+    if (g.type === 'pinch') {
+      if (this.pointers.size === 0) this.gesture = null;
+      return;
+    }
+    if (g.pid !== e.pointerId) return;
+    if (g.type === 'pan') {
+      const wasTap = !this.dragMoved && this.pointers.size === 0;
+      this.gesture = null;
+      if (wasTap && had) this.onTap(g.downWorld, g.downScreen);
+      else if (!wasTap) this.draw();
+      return;
+    }
+    const wasTap = !this.dragMoved && this.pointers.size === 0 && had;
+    const drag = g;
+    this.endDragGesture();
+    if (wasTap && drag.type === 'vertex') {
+      const item = findItem(this.doc, drag.itemId);
+      if (item && item.kind === 'polygon') {
+        this.vertexSel = { itemId: drag.itemId, index: drag.index };
+        this.draw();
+      }
+    }
+  }
+
+  private onPointerCancel(e: PointerEvent): void {
+    this.pointers.delete(e.pointerId);
+    const g = this.gesture;
+    if (!g) return;
+    if (g.type === 'pinch' || g.type === 'pan') {
+      if (this.pointers.size === 0) this.gesture = null;
+      return;
+    }
+    this.endDragGesture();
+  }
+
+  private onTap(world: Vec2, screen: Vec2): void {
+    if (this.section === 'draw') {
+      if (this.tool === 'select') {
+        if (this.selectedId || this.vertexSel) {
+          this.selectedId = null;
+          this.vertexSel = null;
+          this.updatePanel(true);
+          this.draw();
+        }
+      } else {
+        this.creationTap(world, screen);
+      }
+      return;
+    }
+    if (this.section === 'layout') {
+      // the canvas selection is the same selectedId the panel's "Add selected" uses
+      const item = this.itemAtWorld(world);
+      const id = item ? item.id : null;
+      if (id !== this.selectedId) this.pickLayoutItem(id);
+      return;
+    }
+    // laser section: the sheet only shows the job; a tap only matters with "Go to point" armed
+    if (this.goMode) {
+      if (!this.grbl?.isConnected) {
+        toast('Connect the laser first', 'err');
+        return;
+      }
+      const sh = this.doc.sheet;
+      const x = clamp(world.x, 0, sh.w);
+      const y = clamp(world.y, 0, sh.h);
+      void this.grbl.goTo(x, y).catch((err: Error) => toast(err.message, 'err'));
+    }
+  }
+
+  private updateCursor(): void {
+    let c = 'default';
+    if (this.section === 'draw') {
+      if (this.tool !== 'select') c = 'crosshair';
+      else if (this.hoverScreen) {
+        if (this.selectedId && this.handleAt(this.hoverScreen)) c = 'pointer';
+        else if (this.hoverWorld && this.itemAtWorld(this.hoverWorld)) c = 'move';
+      }
+    } else if (this.section === 'laser' && this.goMode) c = 'crosshair';
+    else if (this.section === 'layout' && this.hoverWorld && this.itemAtWorld(this.hoverWorld)) c = 'pointer';
+    this.canvas.style.cursor = c;
+  }
+
+  // ================================================================ keyboard
+
+  private onKeyDown(e: KeyboardEvent): void {
+    const t = e.target as HTMLElement | null;
+    const typing = !!t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable);
+    const backdrop = document.getElementById('modal-backdrop');
+    if ((backdrop && !backdrop.hidden) || typing) return;
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod) {
+      const k = e.key.toLowerCase();
+      if (k === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) this.redo();
+        else this.undo();
+      } else if (k === 'y') {
+        e.preventDefault();
+        this.redo();
+      } else if (k === 'c') {
+        this.copySelected();
+      } else if (k === 'x') {
+        e.preventDefault();
+        this.cutSelected();
+      } else if (k === 'v') {
+        e.preventDefault();
+        this.paste();
+      } else if (k === 'd') {
+        e.preventDefault();
+        this.duplicateSelected();
+      }
+      return;
+    }
+    if (e.key === 'Escape') {
+      this.handleEscape();
+      return;
+    }
+    if (e.key === 'Enter') {
+      if (this.section === 'draw' && this.draft) this.draftFinish();
+      return;
+    }
+    if (e.key === 'Backspace' || e.key === 'Delete') {
+      if (this.section === 'draw' && this.draft) {
+        e.preventDefault();
+        this.draftUndoPoint();
+      } else if (this.section === 'draw' && this.tool === 'select' && this.selectedId) {
+        e.preventDefault();
+        this.deleteSelected();
+      }
+      return;
+    }
+    if (this.section !== 'draw') return;
+    const k = e.key.toLowerCase();
+    if (k === 'v') this.setTool('select');
+    else if (k === 'p') this.setTool('polygon');
+    else if (k === 'c') this.setTool('circle');
+    else if (k === 'l') this.setTool('line');
+    else if (k === 't') this.setTool('text');
+    else if (k.startsWith('arrow')) {
+      const item = this.selectedItem();
+      if (!item || this.tool !== 'select') return;
+      e.preventDefault();
+      const step = e.shiftKey ? 10 : 1;
+      const dx = k === 'arrowleft' ? -step : k === 'arrowright' ? step : 0;
+      const dy = k === 'arrowdown' ? -step : k === 'arrowup' ? step : 0;
+      this.hist.commit((dr) => {
+        const it = dr.items.find((i) => i.id === item.id);
+        if (it) moveItem(it, dx, dy);
+      });
+      this.save();
+      this.updateHistButtons();
+      this.refreshLive();
+      this.draw();
+    }
+  }
+
+  private handleEscape(): void {
+    if (this.toolflyOpen) {
+      this.closeToolFly();
+    } else if (this.editor) {
+      this.cancelEditor();
+    } else if (this.draft) {
+      this.cancelDraft();
+    } else if (this.vertexSel) {
+      this.vertexSel = null;
+      this.draw();
+    } else if (this.goMode) {
+      this.goMode = false;
+      this.updatePanel(false);
+      this.draw();
+    } else if (this.selectedId) {
+      if (this.section === 'layout') this.pickLayoutItem(null);
+      else this.selectItem(null);
+    }
+  }
+
+  // ================================================================ layout actions
+
+  openAddDialog(): void {
+    openDialog({ title: 'Add to layout', body: addDialogBody(this) });
+  }
+
+  /** "Add selected" button: one click when there is nothing to choose, a small chooser otherwise. */
+  addSelectedToLayout(): void {
+    const item = this.selectedItem();
+    if (!item) {
+      toast('Select a shape on the sheet first', 'info');
+      return;
+    }
+    if (item.kind === 'line') {
+      this.addEntry(item.id, 'line');
+      return;
+    }
+    if (item.kind === 'text') {
+      if (isStrokeFont(item.font)) {
+        this.addEntry(item.id, 'outline');
+        return;
+      }
+      this.openAddTextDialog(item);
+      return;
+    }
+    if (!item.pattern) {
+      this.addEntry(item.id, 'outline');
+      return;
+    }
+    this.openAddSelectedDialog(item);
+  }
+
+  /** One row of an "Add … as" / export chooser (title + explanation + icon). */
+  private addMenuRow(
+    icon: 'star' | 'frame' | 'shapes' | 'grid' | 'download',
+    title: string,
+    sub: string,
+    run: () => void,
+  ): HTMLButtonElement {
+    const b = h('button', 'menurow');
+    b.type = 'button';
+    b.dataset.close = '';
+    b.innerHTML = `${iconSvg(icon, 20)}<span><b></b><em></em></span>`;
+    b.querySelector('b')!.textContent = title;
+    b.querySelector('em')!.textContent = sub;
+    b.addEventListener('click', run);
+    return b;
+  }
+
+  private openAddSelectedDialog(item: Item): void {
+    const body = h('div', 'menulist');
+    body.append(
+      this.addMenuRow('star', 'Pattern', 'The woven strings inside the shape', () => this.addEntries(item.id, ['pattern'])),
+      this.addMenuRow('frame', 'Outline', 'The border only', () => this.addEntries(item.id, ['outline'])),
+      this.addMenuRow('shapes', 'Both', 'Pattern first, then its outline — added together', () =>
+        this.addEntries(item.id, ['pattern', 'outline']),
+      ),
+    );
+    openDialog({ title: `Add ${item.name} as`, body });
+  }
+
+  private openAddTextDialog(item: Item): void {
+    const body = h('div', 'menulist');
+    body.append(
+      this.addMenuRow('grid', 'Fill', 'Solid hatch lines inside the letters', () => this.addEntries(item.id, ['fill'])),
+      this.addMenuRow('frame', 'Outline', 'Trace the letter contours only', () => this.addEntries(item.id, ['outline'])),
+      this.addMenuRow('shapes', 'Both', 'Fill first, then its outline — added together', () =>
+        this.addEntries(item.id, ['fill', 'outline']),
+      ),
+    );
+    openDialog({ title: `Add ${item.name} as`, body });
+  }
+
+  /** Select a shape from the Layout canvas or the row names: updates panel, highlight and "Add selected". */
+  pickLayoutItem(id: string | null): void {
+    if (this.selectedId === id) return;
+    if (this.editor) this.applyEditor();
+    this.selectedId = id;
+    this.vertexSel = null;
+    this.updatePanel(false);
+    this.draw();
+  }
+
+  addEntry(itemId: string, op: Op): void {
+    this.addEntries(itemId, [op]);
+  }
+
+  /** Append one or more rows for a shape in a single undo step ("Both" = pattern + outline). */
+  addEntries(itemId: string, ops: Op[]): void {
+    const item = findItem(this.doc, itemId);
+    if (!item) return;
+    const allowed = ops.filter((op) => opAllowed(item, op));
+    if (!allowed.length) return;
+    const entries: Entry[] = allowed.map((op) => ({
+      id: newId(),
+      itemId,
+      op,
+      power: this.lastSettings.power,
+      speed: this.lastSettings.speed,
+      passes: op === 'pattern' ? 1 : this.lastSettings.passes,
+    }));
+    this.hist.commit((dr) => {
+      dr.layout.push(...entries);
+    });
+    this.selectedId = itemId;
+    this.vertexSel = null;
+    this.save();
+    this.updateHistButtons();
+    this.updatePanel(false);
+    this.draw();
+    toast(`${item.name} · ${allowed.map((op) => OP_LABEL[op]).join(' + ')} added`, 'ok');
+  }
+
+  /** Delete every ticked layout row in one undo step. */
+  removeSelectedEntries(): void {
+    const ids = new Set(this.layoutSelection);
+    if (!ids.size) return;
+    let n = 0;
+    this.hist.commit((dr) => {
+      dr.layout = dr.layout.filter((e) => {
+        if (!ids.has(e.id)) return true;
+        n++;
+        return false;
+      });
+    });
+    this.layoutSelection.clear();
+    this.save();
+    this.updateHistButtons();
+    this.updatePanel(false);
+    this.draw();
+    toast(`Removed ${n} entr${n === 1 ? 'y' : 'ies'} from the layout`, 'ok');
+  }
+
+  removeEntry(id: string): void {
+    this.layoutSelection.delete(id);
+    this.hist.commit((dr) => {
+      dr.layout = dr.layout.filter((e) => e.id !== id);
+    });
+    this.save();
+    this.updateHistButtons();
+    this.updatePanel(false);
+    this.draw();
+  }
+
+  toggleEntrySelected(id: string): void {
+    if (this.layoutSelection.has(id)) this.layoutSelection.delete(id);
+    else this.layoutSelection.add(id);
+  }
+
+  selectAllEntries(): void {
+    for (const e of this.doc.layout) this.layoutSelection.add(e.id);
+  }
+
+  clearEntrySelection(): void {
+    this.layoutSelection.clear();
+  }
+
+  editEntry(entryId: string, field: 'power' | 'speed' | 'passes', raw: number): number {
+    const e = this.doc.layout.find((x) => x.id === entryId);
+    if (!e || !Number.isFinite(raw)) return raw;
+    this.hist.begin();
+    let out = raw;
+    if (field === 'power') {
+      out = clamp(Math.round(raw), 0, 100);
+      e.power = out;
+      this.lastSettings.power = out;
+    } else if (field === 'speed') {
+      out = clamp(Math.round(raw), 10, 30000);
+      e.speed = out;
+      this.lastSettings.speed = out;
+    } else if (e.op === 'pattern') {
+      out = 1;
+    } else {
+      out = clamp(Math.round(raw), 1, 50);
+      e.passes = out;
+      this.lastSettings.passes = out;
+    }
+    this.refreshLive();
+    return out;
+  }
+
+  applyBatch(power: number | null, speed: number | null, passes: number | null): void {
+    const ids = new Set(this.layoutSelection);
+    if (!ids.size) return;
+    let n = 0;
+    this.hist.commit((dr) => {
+      for (const e of dr.layout) {
+        if (!ids.has(e.id)) continue;
+        n++;
+        if (power !== null) e.power = clamp(Math.round(power), 0, 100);
+        if (speed !== null) e.speed = clamp(Math.round(speed), 10, 30000);
+        if (passes !== null && e.op !== 'pattern') e.passes = clamp(Math.round(passes), 1, 50);
+      }
+    });
+    if (power !== null) this.lastSettings.power = clamp(Math.round(power), 0, 100);
+    if (speed !== null) this.lastSettings.speed = clamp(Math.round(speed), 10, 30000);
+    if (passes !== null) this.lastSettings.passes = clamp(Math.round(passes), 1, 50);
+    this.save();
+    this.updateHistButtons();
+    this.refreshLive();
+    toast(`Updated ${n} entr${n === 1 ? 'y' : 'ies'}`, 'ok');
+  }
+
+  setLayoutOrder(ids: string[]): void {
+    const cur = this.doc.layout.map((e) => e.id);
+    if (cur.length !== ids.length || cur.some((id, i) => id !== ids[i])) {
+      this.hist.commit((dr) => {
+        const pos = new Map(ids.map((id, i) => [id, i]));
+        dr.layout = dr.layout.slice().sort((a, b) => (pos.get(a.id) ?? 0) - (pos.get(b.id) ?? 0));
+      });
+      this.save();
+      this.updateHistButtons();
+      this.refreshLive();
+      this.draw();
+    }
+  }
+
+  setSheetField(field: 'w' | 'h', raw: number): number {
+    if (!Number.isFinite(raw)) return this.doc.sheet[field];
+    this.hist.begin();
+    const v = clamp(roundTo(raw, 1), 50, 3000);
+    this.doc.sheet[field] = v;
+    this.clampView();
+    this.draw();
+    this.refreshLive();
+    return v;
+  }
+
+  // ================================================================ laser
+
+  async connect(): Promise<void> {
+    if (this.grbl || this.connecting) return;
+    if (!webSerialAvailable()) {
+      const body = h('div');
+      body.append(
+        note(
+          'This browser cannot talk to USB serial devices directly. Chrome or Edge on desktop works; on Android, Web Serial needs a recent Chrome over HTTPS. You can try the whole workflow with the built-in simulator.',
+        ),
+      );
+      const row = h('div', 'dialog-actions');
+      const sim = button('Use simulator', { cls: 'primary', onClick: () => void this.connectSimulator() });
+      const cancel = button('Cancel', { cls: 'ghost' });
+      sim.dataset.close = '';
+      cancel.dataset.close = '';
+      row.append(cancel, sim);
+      body.append(row);
+      openDialog({ title: 'Web Serial is not available', body });
+      return;
+    }
+    let transport: Transport;
+    this.connecting = true;
+    try {
+      transport = await WebSerialTransport.request();
+    } catch (err) {
+      const er = err as Error;
+      if (er.name !== 'NotFoundError' && !/No port selected/i.test(er.message)) toast(er.message, 'err');
+      return;
+    } finally {
+      this.connecting = false;
+    }
+    await this.attachMachine(transport);
+  }
+
+  async connectSimulator(): Promise<void> {
+    if (this.grbl || this.connecting) return;
+    await this.attachMachine(new SimulatorTransport());
+  }
+
+  private async attachMachine(transport: Transport): Promise<void> {
+    this.connecting = true;
+    const g = new GrblController(transport);
+    g.onStatus = (st) => this.onMachineStatus(st);
+    g.onError = (msg) => toast(msg, 'err');
+    g.onLine = (line) => {
+      if (line.startsWith('laser mode')) toast('Laser mode enabled on the controller ($32=1)');
+    };
+    this.grbl = g;
+    this.updatePanel(false);
+    try {
+      await g.connect();
+      toast(`Connected — ${g.status.version ? `GRBL ${g.status.version}` : transport.label}`, 'ok');
+    } catch (err) {
+      this.grbl = null;
+      toast((err as Error).message, 'err');
+    }
+    this.connecting = false;
+    this.onMachineStatus(g.status);
+    this.updatePanel(false);
+    this.draw();
+  }
+
+  async disconnect(): Promise<void> {
+    const g = this.grbl;
+    this.grbl = null;
+    this.goMode = false;
+    await g?.disconnect();
+    this.onMachineStatus(g?.status ?? { state: 'offline', wpos: null, mpos: null, feed: 0, spindle: 0, version: '', settings: new Map() });
+    this.updatePanel(false);
+    this.draw();
+  }
+
+  private onMachineStatus(s: MachineStatus): void {
+    const connected = s.state !== 'offline';
+    this.mpill.classList.toggle('on', connected && s.state !== 'alarm');
+    this.mpill.classList.toggle('busy', s.state === 'run' || s.state === 'jog' || s.state === 'hold');
+    this.mpill.classList.toggle('alarm', s.state === 'alarm');
+    this.mled.className = `led ${ledClass(s.state)}`;
+    const version = this.grbl?.status.version ?? s.version;
+    this.mtext.textContent = connected ? (version ? `GRBL ${version}` : 'Online') : 'Offline';
+
+    const q = (sel: string): HTMLElement | null => document.querySelector<HTMLElement>(sel);
+    const stEl = q('[data-m-state]');
+    if (stEl) {
+      stEl.textContent = connected ? s.state.toUpperCase() : 'Offline';
+      stEl.className = '';
+    }
+    const led = q('[data-m-led]');
+    if (led) led.className = `led ${ledClass(s.state)}`;
+    const ver = q('[data-m-ver]');
+    if (ver) ver.textContent = connected && version ? `GRBL ${version}` : '';
+    const pos = s.wpos ?? s.mpos;
+    const xEl = q('[data-m-x]');
+    if (xEl) xEl.textContent = connected && pos ? fmtNum(pos.x, 1) : '—';
+    const yEl = q('[data-m-y]');
+    if (yEl) yEl.textContent = connected && pos ? fmtNum(pos.y, 1) : '—';
+    this.draw();
+  }
+
+  jog(axis: 'X' | 'Y', dir: number): void {
+    if (!this.grbl?.isConnected) {
+      toast('Connect the laser first', 'err');
+      return;
+    }
+    void this.grbl.jog(axis, dir * this.jogStep).catch((e: Error) => toast(e.message, 'err'));
+  }
+
+  setJogStep(v: number): void {
+    this.jogStep = v;
+  }
+
+  async zeroHere(): Promise<void> {
+    if (!this.grbl?.isConnected) {
+      toast('Connect the laser first', 'err');
+      return;
+    }
+    try {
+      await this.grbl.setWorkZero();
+      toast('Work zero set — the head sits at sheet 0, 0', 'ok');
+    } catch (e) {
+      toast((e as Error).message, 'err');
+    }
+  }
+
+  goToOrigin(): void {
+    if (!this.grbl?.isConnected) return;
+    void this.grbl.goTo(0, 0).catch((e: Error) => toast(e.message, 'err'));
+  }
+
+  toggleGoMode(): void {
+    if (!this.goMode && !this.grbl?.isConnected) {
+      toast('Connect the laser first', 'err');
+      return;
+    }
+    this.goMode = !this.goMode;
+    this.updatePanel(false);
+    this.draw();
+  }
+
+  async unlock(): Promise<void> {
+    try {
+      await this.grbl?.unlock();
+      toast('Alarm cleared', 'ok');
+    } catch (e) {
+      toast((e as Error).message, 'err');
+    }
+  }
+
+  private dialogActions(...buttons: HTMLButtonElement[]): HTMLElement {
+    const row = h('div', 'dialog-actions');
+    for (const b of buttons) {
+      b.dataset.close = '';
+      row.append(b);
+    }
+    return row;
+  }
+
+  plot(): void {
+    if (this.isBusy()) return;
+    if (!this.grbl?.isConnected) {
+      toast('Connect the laser first', 'err');
+      return;
+    }
+    const info = this.jobInfo();
+    if (info.empty) {
+      toast('The layout is empty', 'err');
+      return;
+    }
+    const body = h('div');
+    body.append(
+      kv('Entries', String(info.entries)),
+      kv('Estimated time', fmtTime(info.seconds)),
+      kv('Size', `${fmtNum(info.w, 1)} × ${fmtNum(info.h, 1)} mm`),
+    );
+    if (info.outside) body.append(note('Heads up: part of the job lies outside the work area.', 'warnline'));
+    body.append(
+      note('The layout runs top to bottom. Wear goggles and keep the lid closed.', 'note fine'),
+      this.dialogActions(
+        button('Cancel', { cls: 'ghost' }),
+        button('Plot', { cls: 'primary', icon: 'play', onClick: () => void this.startPlot() }),
+      ),
+    );
+    openDialog({ title: 'Start plotting?', body });
+  }
+
+  private async startPlot(): Promise<void> {
+    if (!this.grbl?.isConnected || this.isBusy()) return;
+    const job = buildJob(this.doc, this.grbl.maxS);
+    await this.runJob(job, 'Plotting');
+  }
+
+  frameJob(): void {
+    if (!this.grbl?.isConnected) {
+      toast('Connect the laser first', 'err');
+      return;
+    }
+    if (this.isBusy()) return;
+    const job = buildFrame(this.doc);
+    if (!job) {
+      toast('The layout is empty', 'err');
+      return;
+    }
+    void this.runJob(job, 'Framing');
+  }
+
+  traceJob(): void {
+    if (!this.grbl?.isConnected) {
+      toast('Connect the laser first', 'err');
+      return;
+    }
+    if (this.isBusy()) return;
+    if (!buildTrace(this.doc)) {
+      toast('The layout is empty', 'err');
+      return;
+    }
+    const body = h('div');
+    body.append(
+      note('The head follows every outline in the layout with the laser at 2 % power. Wear goggles.'),
+      this.dialogActions(
+        button('Cancel', { cls: 'ghost' }),
+        button('Trace', { cls: 'primary', onClick: () => void this.startTrace() }),
+      ),
+    );
+    openDialog({ title: `Trace outlines at ${TRACE_POWER} %?`, body });
+  }
+
+  private async startTrace(): Promise<void> {
+    if (!this.grbl?.isConnected || this.isBusy()) return;
+    const job = buildTrace(this.doc, this.grbl.maxS);
+    if (!job) return;
+    await this.runJob(job, 'Tracing');
+  }
+
+  private async runJob(job: Job, title: string): Promise<void> {
+    if (!this.grbl?.isConnected || this.isBusy()) return;
+    this.goMode = false;
+    this.job = { phase: 'running', title, done: 0, total: job.lines.length, started: Date.now() };
+    this.updatePanel(false);
+    this.updateJobCard();
+    void this.requestWakeLock();
+    try {
+      await this.grbl.stream(job.lines, (done) => {
+        this.job.done = done;
+        this.scheduleJobCard();
+      });
+      this.job.phase = 'done';
+      toast(`${title} finished`, 'ok');
+    } catch (e) {
+      if (e instanceof CancelledError) this.job.phase = 'idle';
+      else {
+        this.job.phase = 'error';
+        toast((e as Error).message, 'err');
+      }
+    } finally {
+      this.releaseWakeLock();
+      this.updateJobCard();
+      this.draw();
+      this.updatePanel(false);
+    }
+  }
+
+  private scheduleJobCard(): void {
+    if (this.jobRaf) return;
+    this.jobRaf = requestAnimationFrame(() => {
+      this.jobRaf = 0;
+      this.updateJobCard();
+    });
+  }
+
+  private updateJobCard(): void {
+    const j = this.job;
+    window.clearTimeout(this.hideTimer);
+    document.body.classList.toggle('has-job', j.phase !== 'idle');
+    if (j.phase === 'idle') {
+      this.jobcard.hidden = true;
+      return;
+    }
+    this.jobcard.hidden = false;
+    const pct = j.total ? (j.done / j.total) * 100 : 0;
+    this.jobTitle.textContent =
+      j.phase === 'paused'
+        ? `${j.title} · paused`
+        : j.phase === 'done'
+          ? `${j.title} · finished`
+          : j.phase === 'error'
+            ? `${j.title} · stopped`
+            : `${j.title}…`;
+    this.jobPct.textContent = `${pct.toFixed(0)} %`;
+    this.jobBar.style.width = `${pct}%`;
+    const elapsed = j.started ? (Date.now() - j.started) / 1000 : 0;
+    const remaining = j.done > 6 && j.done < j.total ? (elapsed / j.done) * (j.total - j.done) : 0;
+    this.jobMeta.textContent =
+      j.phase === 'error'
+        ? 'Check the machine, then dismiss.'
+        : `${j.done} / ${j.total} steps · ${fmtTime(elapsed)}${remaining > 1 ? ` · ~${fmtTime(remaining)} left` : ''}`;
+    this.jobPauseBtn.textContent = j.phase === 'paused' ? 'Resume' : 'Pause';
+    this.jobPauseBtn.hidden = j.phase === 'done' || j.phase === 'error';
+    this.jobStopBtn.textContent = j.phase === 'done' || j.phase === 'error' ? 'Dismiss' : 'Stop';
+    if (j.phase === 'done' || j.phase === 'error') {
+      this.hideTimer = window.setTimeout(
+        () => {
+          if (this.job.phase === j.phase) {
+            this.job = { ...this.job, phase: 'idle' };
+            this.jobcard.hidden = true;
+          }
+        },
+        j.phase === 'done' ? 3500 : 12000,
+      );
+    }
+  }
+
+  togglePause(): void {
+    const j = this.job;
+    if (j.phase === 'running') {
+      this.grbl?.pause();
+      j.phase = 'paused';
+    } else if (j.phase === 'paused') {
+      this.grbl?.resume();
+      j.phase = 'running';
+    }
+    this.updateJobCard();
+  }
+
+  stopJob(): void {
+    const j = this.job;
+    if (j.phase === 'done' || j.phase === 'error') {
+      this.job = { ...j, phase: 'idle' };
+      this.updateJobCard();
+      return;
+    }
+    this.grbl?.softReset();
+    this.job = { ...j, phase: 'idle' };
+    this.updateJobCard();
+    toast('Stopped');
+  }
+
+  private async requestWakeLock(): Promise<void> {
+    try {
+      const nav = navigator as unknown as {
+        wakeLock?: { request(type: string): Promise<{ release(): Promise<void> }> };
+      };
+      this.wakeLock = (await nav.wakeLock?.request('screen')) ?? null;
+    } catch {
+      this.wakeLock = null;
+    }
+  }
+
+  private releaseWakeLock(): void {
+    void this.wakeLock?.release().catch(() => undefined);
+    this.wakeLock = null;
+  }
+
+  // ================================================================ rendering
+
+  private draw(): void {
+    const c = this.canvas;
+    const ctx = this.ctx;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const cw = Math.max(1, c.clientWidth);
+    const ch = Math.max(1, c.clientHeight);
+    const dw = Math.round(cw * dpr);
+    const dh = Math.round(ch * dpr);
+    if (c.width !== dw || c.height !== dh) {
+      c.width = dw;
+      c.height = dh;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    this.hintEl.textContent = this.hintText();
+
+    const v = this.view;
+    const doc = this.doc;
+    const sw = doc.sheet.w;
+    const sh = doc.sheet.h;
+    const sx0 = v.tx;
+    const sx1 = v.tx + sw * v.scale;
+    const sy0 = v.ty - sh * v.scale;
+    const sy1 = v.ty;
+
+    // desk
+    ctx.fillStyle = DESK;
+    ctx.fillRect(0, 0, cw, ch);
+    const glow = ctx.createRadialGradient(cw * 0.5, ch * 0.3, 10, cw * 0.5, ch * 0.55, Math.max(cw, ch) * 0.8);
+    glow.addColorStop(0, 'rgba(255,252,245,0.65)');
+    glow.addColorStop(1, 'rgba(255,252,245,0)');
+    ctx.fillStyle = glow;
+    ctx.fillRect(0, 0, cw, ch);
+
+    // sheet
+    ctx.save();
+    ctx.shadowColor = 'rgba(90, 68, 38, 0.24)';
+    ctx.shadowBlur = 34;
+    ctx.shadowOffsetY = 12;
+    ctx.fillStyle = PAPER;
+    ctx.fillRect(sx0, sy0, sx1 - sx0, sy1 - sy0);
+    ctx.restore();
+    ctx.strokeStyle = 'rgba(110, 90, 60, 0.15)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(sx0 + 0.5, sy0 + 0.5, sx1 - sx0 - 1, sy1 - sy0 - 1);
+
+    if (sx1 > -80 && sy1 > -40 && sx0 < cw + 40 && sy0 < ch + 40) {
+      this.drawGrid(ctx, sx0, sy0, sx1, sy1, cw, ch);
+      this.drawRulers(ctx, sx0, sy0, sx1, sy1, cw, ch);
+      this.drawOriginAxes(ctx);
+    }
+
+    // world space
+    ctx.save();
+    ctx.translate(v.tx, v.ty);
+    ctx.scale(v.scale, -v.scale);
+
+    if (this.section === 'laser') {
+      // the Laser sheet shows exactly what the machine will draw
+      this.drawJob(ctx);
+    } else {
+      for (const item of doc.items) this.drawItem(ctx, item);
+    }
+    this.updateHoverSnap();
+
+    if (this.section === 'layout' && this.selectedId) {
+      const it = findItem(doc, this.selectedId);
+      if (it) this.drawHighlight(ctx, it);
+    }
+    if (this.draft) this.drawDraft(ctx);
+    if (this.section === 'draw' && this.tool === 'select' && !this.draft) {
+      const it = this.selectedItem();
+      if (it) this.drawSelection(ctx, it);
+    }
+    if (this.snapShown && this.snapShown.kind !== 'grid') this.drawSnap(ctx, this.snapShown.p);
+    this.drawHead(ctx);
+    ctx.restore();
+
+    if (this.snapShown && this.snapShown.kind !== 'grid' && this.snapShown.label) {
+      this.drawSnapLabel(ctx, this.snapShown);
+    }
+    this.zoomLabel.textContent = `${Math.round(v.scale * 100)}%`;
+    this.updateOverlay();
+  }
+
+  private drawGrid(
+    ctx: CanvasRenderingContext2D,
+    sx0: number,
+    sy0: number,
+    sx1: number,
+    sy1: number,
+    cw: number,
+    ch: number,
+  ): void {
+    const v = this.view;
+    const sw = this.doc.sheet.w;
+    const sh = this.doc.sheet.h;
+    let step = 100;
+    for (const s of [1, 2, 5, 10, 20, 50, 100]) {
+      if (s * v.scale >= 18) {
+        step = s;
+        break;
+      }
+    }
+    const wl = Math.max(0, (0 - v.tx) / v.scale);
+    const wr = Math.min(sw, (cw - v.tx) / v.scale);
+    const wb = Math.max(0, (v.ty - ch) / v.scale);
+    const wt = Math.min(sh, v.ty / v.scale);
+    const i0 = Math.ceil(wl / step);
+    const i1 = Math.floor(wr / step);
+    const j0 = Math.ceil(wb / step);
+    const j1 = Math.floor(wt / step);
+    if (i1 < i0 || j1 < j0) return;
+    if (i1 - i0 > 300 || j1 - j0 > 300) return;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(sx0, sy0, sx1 - sx0, sy1 - sy0);
+    ctx.clip();
+    ctx.fillStyle = 'rgba(92, 74, 48, 0.17)';
+    ctx.beginPath();
+    for (let i = i0; i <= i1; i++) {
+      const sx = v.tx + i * step * v.scale;
+      for (let j = j0; j <= j1; j++) {
+        if (i % 5 === 0 && j % 5 === 0) continue;
+        const sy = v.ty - j * step * v.scale;
+        ctx.moveTo(sx + 1.05, sy);
+        ctx.arc(sx, sy, 1.05, 0, Math.PI * 2);
+      }
+    }
+    ctx.fill();
+    ctx.fillStyle = 'rgba(92, 74, 48, 0.34)';
+    ctx.beginPath();
+    for (let i = i0; i <= i1; i++) {
+      if (i % 5 !== 0) continue;
+      const sx = v.tx + i * step * v.scale;
+      for (let j = j0; j <= j1; j++) {
+        if (j % 5 !== 0) continue;
+        const sy = v.ty - j * step * v.scale;
+        ctx.moveTo(sx + 1.55, sy);
+        ctx.arc(sx, sy, 1.55, 0, Math.PI * 2);
+      }
+    }
+    ctx.fill();
+    ctx.restore();
+  }
+
+  private drawRulers(
+    ctx: CanvasRenderingContext2D,
+    sx0: number,
+    sy0: number,
+    sx1: number,
+    sy1: number,
+    cw: number,
+    ch: number,
+  ): void {
+    const v = this.view;
+    const sw = this.doc.sheet.w;
+    const sh = this.doc.sheet.h;
+    let tickStep = 100;
+    for (const s of [1, 2, 5, 10, 20, 50, 100]) {
+      if (s * v.scale >= 8) {
+        tickStep = s;
+        break;
+      }
+    }
+    let labelStep = 500;
+    for (const s of [10, 20, 50, 100, 200, 500]) {
+      if (s * v.scale >= 44) {
+        labelStep = s;
+        break;
+      }
+    }
+    ctx.save();
+    ctx.strokeStyle = 'rgba(90, 72, 46, 0.4)';
+    ctx.lineWidth = 1;
+    ctx.font = '600 10px system-ui, -apple-system, sans-serif';
+
+    // top ruler
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    const wl = Math.max(0, (0 - v.tx) / v.scale);
+    const wr = Math.min(sw, (cw - v.tx) / v.scale);
+    ctx.beginPath();
+    const labelsTop: Array<[number, number]> = [];
+    for (let k = Math.ceil(wl / tickStep); k * tickStep <= wr + 1e-9; k++) {
+      const wx = k * tickStep;
+      const sx = v.tx + wx * v.scale;
+      const major = Math.abs(wx / labelStep - Math.round(wx / labelStep)) < 1e-9;
+      const tl = major ? 6 : 3;
+      ctx.moveTo(Math.round(sx) + 0.5, sy0 - 3);
+      ctx.lineTo(Math.round(sx) + 0.5, sy0 - 3 - tl);
+      if (major) labelsTop.push([sx, wx]);
+    }
+    ctx.stroke();
+    ctx.fillStyle = 'rgba(80, 64, 42, 0.64)';
+    for (const [sx, wx] of labelsTop) {
+      if (sx > -20 && sx < cw + 20) ctx.fillText(String(Math.round(wx)), sx, sy0 - 13);
+    }
+
+    // left ruler
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    const wb = Math.max(0, (v.ty - ch) / v.scale);
+    const wt = Math.min(sh, v.ty / v.scale);
+    ctx.beginPath();
+    const labelsLeft: Array<[number, number]> = [];
+    for (let k = Math.ceil(wb / tickStep); k * tickStep <= wt + 1e-9; k++) {
+      const wy = k * tickStep;
+      const sy = v.ty - wy * v.scale;
+      const major = Math.abs(wy / labelStep - Math.round(wy / labelStep)) < 1e-9;
+      const tl = major ? 6 : 3;
+      ctx.moveTo(sx0 - 3, Math.round(sy) + 0.5);
+      ctx.lineTo(sx0 - 3 - tl, Math.round(sy) + 0.5);
+      if (major) labelsLeft.push([sy, wy]);
+    }
+    ctx.stroke();
+    ctx.fillStyle = 'rgba(80, 64, 42, 0.64)';
+    for (const [sy, wy] of labelsLeft) {
+      if (sy > 12 && sy < ch - 12) ctx.fillText(String(Math.round(wy)), sx0 - 13, sy);
+    }
+    ctx.restore();
+    void sx1;
+    void sy1;
+  }
+
+  private drawOriginAxes(ctx: CanvasRenderingContext2D): void {
+    const p = this.view.toScreen(0, 0);
+    ctx.save();
+    ctx.strokeStyle = 'rgba(207, 95, 30, 0.78)';
+    ctx.fillStyle = 'rgba(207, 95, 30, 0.9)';
+    ctx.lineWidth = 1.4;
+    const L = 18;
+    ctx.beginPath();
+    ctx.moveTo(p.x, p.y);
+    ctx.lineTo(p.x + L, p.y);
+    ctx.moveTo(p.x + L, p.y);
+    ctx.lineTo(p.x + L - 5, p.y - 3);
+    ctx.moveTo(p.x + L, p.y);
+    ctx.lineTo(p.x + L - 5, p.y + 3);
+    ctx.moveTo(p.x, p.y);
+    ctx.lineTo(p.x, p.y - L);
+    ctx.moveTo(p.x, p.y - L);
+    ctx.lineTo(p.x - 3, p.y - L + 5);
+    ctx.moveTo(p.x, p.y - L);
+    ctx.lineTo(p.x + 3, p.y - L + 5);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, 2.1, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.font = '700 9.5px system-ui, -apple-system, sans-serif';
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    ctx.fillText('X', p.x + L + 4, p.y + 0.5);
+    ctx.textAlign = 'center';
+    ctx.fillText('Y', p.x, p.y - L - 9);
+    ctx.restore();
+  }
+
+  private patternPath(item: Item): Path2D | null {
+    const segs = patternSegments(item);
+    if (!segs.length) return null;
+    let ent = this.pathCache.get(item.id);
+    if (!ent || ent.segs !== segs) {
+      const p = new Path2D();
+      for (const [a, b] of segs) {
+        p.moveTo(a.x, a.y);
+        p.lineTo(b.x, b.y);
+      }
+      ent = { segs, path: p };
+      this.pathCache.set(item.id, ent);
+    }
+    return ent.path;
+  }
+
+  private strokePattern(ctx: CanvasRenderingContext2D, item: Item): void {
+    const path = this.patternPath(item);
+    if (!path) return;
+    ctx.strokeStyle = item.color;
+    ctx.globalAlpha = 0.88;
+    ctx.lineWidth = 1.05 / this.view.scale;
+    ctx.stroke(path);
+    ctx.globalAlpha = 1;
+  }
+
+  /** Outline of a polygon/circle, or a line. */
+  private strokeOutline(ctx: CanvasRenderingContext2D, item: Item, widthPx: number): void {
+    ctx.strokeStyle = item.color;
+    ctx.lineWidth = widthPx / this.view.scale;
+    ctx.globalAlpha = 0.96;
+    ctx.beginPath();
+    if (item.kind === 'circle') {
+      const c = item.points[0] ?? { x: 0, y: 0 };
+      ctx.arc(c.x, c.y, Math.max(0.5, item.radius ?? 1), 0, Math.PI * 2);
+    } else if (item.kind === 'polygon') {
+      const pts = item.points;
+      if (pts.length) {
+        ctx.moveTo(pts[0].x, pts[0].y);
+        for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+        ctx.closePath();
+      }
+    } else if (item.points.length >= 2) {
+      ctx.moveTo(item.points[0].x, item.points[0].y);
+      ctx.lineTo(item.points[1].x, item.points[1].y);
+    }
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+
+  private drawItem(ctx: CanvasRenderingContext2D, item: Item): void {
+    if (item.kind === 'text') {
+      this.drawText(ctx, item);
+      return;
+    }
+    if (item.pattern && item.kind !== 'line') this.strokePattern(ctx, item);
+    this.strokeOutline(ctx, item, item.pattern ? 1.5 : 1.9);
+  }
+
+  /** Laser section: only the geometry the job will actually send, in layout order. */
+  private drawJob(ctx: CanvasRenderingContext2D): void {
+    for (const op of jobOps(this.doc)) {
+      if (op.op === 'pattern') this.strokePattern(ctx, op.item);
+      else if (op.op === 'fill') this.strokeSegs(ctx, op.segs, op.item.color, 1.05);
+      else if (op.op === 'outline') {
+        if (op.item.kind === 'text') this.drawText(ctx, op.item, 'outline');
+        else this.strokeOutline(ctx, op.item, op.item.pattern ? 1.5 : 1.9);
+      } else this.strokeOutline(ctx, op.item, 1.9);
+    }
+  }
+
+  private segsPath(segs: Seg[]): Path2D {
+    let p = this.segPathCache.get(segs);
+    if (!p) {
+      p = new Path2D();
+      for (const [a, b] of segs) {
+        p.moveTo(a.x, a.y);
+        p.lineTo(b.x, b.y);
+      }
+      this.segPathCache.set(segs, p);
+    }
+    return p;
+  }
+
+  private strokeSegs(ctx: CanvasRenderingContext2D, segs: Seg[], color: string, widthPx: number): void {
+    if (!segs.length) return;
+    ctx.strokeStyle = color;
+    ctx.globalAlpha = 0.88;
+    ctx.lineWidth = widthPx / this.view.scale;
+    ctx.stroke(this.segsPath(segs));
+    ctx.globalAlpha = 1;
+  }
+
+  private textPaths(lay: TextLayout): { fill: Path2D; stroke: Path2D } {
+    let ent = this.textPathCache.get(lay);
+    if (!ent) {
+      const fill = new Path2D();
+      const stroke = new Path2D();
+      for (const pl of lay.world) {
+        if (pl.pts.length < 2) continue;
+        stroke.moveTo(pl.pts[0].x, pl.pts[0].y);
+        for (let i = 1; i < pl.pts.length; i++) stroke.lineTo(pl.pts[i].x, pl.pts[i].y);
+        if (pl.closed) {
+          stroke.closePath();
+          fill.moveTo(pl.pts[0].x, pl.pts[0].y);
+          for (let i = 1; i < pl.pts.length; i++) fill.lineTo(pl.pts[i].x, pl.pts[i].y);
+          fill.closePath();
+        }
+      }
+      ent = { fill, stroke };
+      this.textPathCache.set(lay, ent);
+    }
+    return ent;
+  }
+
+  /** Sheet rendering of a text item: solid letters (Fill) or traced contours / strokes (Outline). */
+  private drawText(ctx: CanvasRenderingContext2D, item: Item, forced?: 'outline' | 'fill'): void {
+    const lay = textLayout(item);
+    if (!lay.world.length) return;
+    const mode = forced ?? textStyleOf(item);
+    const paths = this.textPaths(lay);
+    if (mode === 'fill' && !lay.stroke) {
+      ctx.fillStyle = item.color;
+      ctx.globalAlpha = 0.86;
+      ctx.fill(paths.fill);
+      ctx.globalAlpha = 1;
+    } else {
+      ctx.strokeStyle = item.color;
+      ctx.lineWidth = 1.7 / this.view.scale;
+      ctx.globalAlpha = 0.96;
+      ctx.stroke(paths.stroke);
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  private drawHighlight(ctx: CanvasRenderingContext2D, item: Item): void {
+    const px = (n: number): number => n / this.view.scale;
+    const b = itemBBox(item);
+    const pad = px(7);
+    ctx.save();
+    ctx.strokeStyle = 'rgba(207, 95, 30, 0.85)';
+    ctx.lineWidth = px(1.5);
+    ctx.setLineDash([px(7), px(5)]);
+    ctx.strokeRect(b.minX - pad, b.minY - pad, b.w + pad * 2, b.h + pad * 2);
+    ctx.restore();
+  }
+
+  private drawDraft(ctx: CanvasRenderingContext2D): void {
+    const d = this.draft;
+    if (!d) return;
+    const v = this.view;
+    const px = (n: number): number => n / v.scale;
+    const hoverOk = !!this.hoverWorld && !this.panning() && !this.editor && !this.pointers.size;
+    const hoverScreen = this.hoverScreen;
+    ctx.save();
+    if (d.kind === 'polygon' || d.kind === 'line') {
+      const pts = d.points;
+      ctx.strokeStyle = ACCENT;
+      ctx.lineWidth = px(2.1);
+      ctx.beginPath();
+      if (pts.length) ctx.moveTo(pts[0].x, pts[0].y);
+      for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+      ctx.stroke();
+
+      const showBand =
+        hoverOk && (d.kind === 'polygon' || pts.length < 2) && (!hoverOk ? false : true);
+      if (showBand && this.hoverWorld) {
+        const close = d.kind === 'polygon' && !!hoverScreen && this.closeCandidate(hoverScreen);
+        const target = close ? pts[0] : this.createSnap(this.hoverWorld).p;
+        const last = pts[pts.length - 1];
+        const lenW = dist(last, target);
+        if (lenW >= 0.3) {
+          // dotted preview line (it also runs back to the start point while closing)
+          ctx.save();
+          ctx.strokeStyle = 'rgba(207, 90, 30, 0.72)';
+          ctx.lineWidth = px(1.6);
+          ctx.setLineDash([px(6), px(5)]);
+          ctx.beginPath();
+          ctx.moveTo(last.x, last.y);
+          ctx.lineTo(target.x, target.y);
+          ctx.stroke();
+          ctx.restore();
+          // smaller-angle arc at the last vertex, between the previous segment and the preview
+          if (!close && pts.length >= 2) {
+            const startDir = angleOf(last, pts[pts.length - 2]);
+            const a1 = angleOf(last, target);
+            const sweep = normDeg(a1 - startDir);
+            if (Math.abs(sweep) > 2 && lenW > 1.5) {
+              ctx.save();
+              ctx.strokeStyle = 'rgba(207, 90, 30, 0.85)';
+              ctx.lineWidth = px(1.3);
+              ctx.beginPath();
+              ctx.arc(last.x, last.y, px(16), rad(startDir), rad(startDir + sweep), sweep < 0);
+              ctx.stroke();
+              ctx.restore();
+            }
+          }
+        }
+      }
+      for (const p of pts) {
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, px(3.8), 0, Math.PI * 2);
+        ctx.fillStyle = PAPER;
+        ctx.fill();
+        ctx.strokeStyle = ACCENT;
+        ctx.lineWidth = px(1.6);
+        ctx.stroke();
+      }
+      if (d.kind === 'polygon' && pts.length >= 3 && hoverOk && hoverScreen && this.closeCandidate(hoverScreen)) {
+        const p = pts[0];
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, px(11), 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(207, 90, 30, 0.16)';
+        ctx.fill();
+        ctx.strokeStyle = ACCENT;
+        ctx.lineWidth = px(1.8);
+        ctx.stroke();
+      }
+    } else if (d.kind === 'circle') {
+      const c = d.center;
+      ctx.beginPath();
+      ctx.arc(c.x, c.y, px(3.8), 0, Math.PI * 2);
+      ctx.fillStyle = PAPER;
+      ctx.fill();
+      ctx.strokeStyle = ACCENT;
+      ctx.lineWidth = px(1.6);
+      ctx.stroke();
+      if (hoverOk && this.hoverWorld) {
+        const q = this.createSnap(this.hoverWorld).p;
+        const r = dist(c, q);
+        if (r >= 0.5) {
+          ctx.save();
+          ctx.strokeStyle = 'rgba(207, 90, 30, 0.72)';
+          ctx.lineWidth = px(1.6);
+          ctx.setLineDash([px(6), px(5)]);
+          ctx.beginPath();
+          ctx.arc(c.x, c.y, r, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.strokeStyle = 'rgba(207, 90, 30, 0.45)';
+          ctx.lineWidth = px(1.2);
+          ctx.beginPath();
+          ctx.moveTo(c.x, c.y);
+          ctx.lineTo(q.x, q.y);
+          ctx.stroke();
+          ctx.restore();
+          ctx.beginPath();
+          ctx.arc(q.x, q.y, px(3.6), 0, Math.PI * 2);
+          ctx.fillStyle = PAPER;
+          ctx.fill();
+          ctx.strokeStyle = ACCENT;
+          ctx.lineWidth = px(1.6);
+          ctx.stroke();
+        }
+      }
+    } else {
+      // premade Square / Rectangle / Triangle: start dot + dashed preview while hovering
+      const pts =
+        hoverOk && this.hoverWorld
+          ? shapePreview(d.shape, d.start, this.createSnap(this.hoverWorld).p)
+          : null;
+      ctx.beginPath();
+      ctx.arc(d.start.x, d.start.y, px(3.8), 0, Math.PI * 2);
+      ctx.fillStyle = PAPER;
+      ctx.fill();
+      ctx.strokeStyle = ACCENT;
+      ctx.lineWidth = px(1.6);
+      ctx.stroke();
+      if (pts) {
+        ctx.save();
+        ctx.strokeStyle = 'rgba(207, 90, 30, 0.72)';
+        ctx.lineWidth = px(1.6);
+        ctx.setLineDash([px(6), px(5)]);
+        ctx.beginPath();
+        ctx.moveTo(pts[0].x, pts[0].y);
+        for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+        ctx.closePath();
+        ctx.stroke();
+        ctx.restore();
+        for (const p of pts) {
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, px(3.4), 0, Math.PI * 2);
+          ctx.fillStyle = PAPER;
+          ctx.fill();
+          ctx.strokeStyle = ACCENT;
+          ctx.lineWidth = px(1.5);
+          ctx.stroke();
+        }
+      }
+    }
+    ctx.restore();
+  }
+
+  private drawSelection(ctx: CanvasRenderingContext2D, item: Item): void {
+    const px = (n: number): number => n / this.view.scale;
+    const b = itemBBox(item);
+    ctx.save();
+    ctx.strokeStyle = 'rgba(207, 90, 30, 0.55)';
+    ctx.lineWidth = px(1.1);
+    ctx.strokeRect(b.minX, b.minY, b.w, b.h);
+
+    const hs = this.getHandles(item);
+    // connector to rotate knob
+    const knob = hs.find((x) => x.kind === 'rotate');
+    if (knob) {
+      ctx.strokeStyle = 'rgba(207, 90, 30, 0.5)';
+      ctx.lineWidth = px(1.1);
+      ctx.beginPath();
+      ctx.moveTo(b.cx, b.maxY + px(3));
+      ctx.lineTo(knob.p.x, knob.p.y - px(9));
+      ctx.stroke();
+    }
+    for (const hd of hs) {
+      if (hd.kind === 'vertex') {
+        const sel = !!this.vertexSel && this.vertexSel.itemId === item.id && this.vertexSel.index === hd.index;
+        ctx.beginPath();
+        ctx.arc(hd.p.x, hd.p.y, px(5), 0, Math.PI * 2);
+        ctx.fillStyle = sel ? ACCENT : PAPER;
+        ctx.fill();
+        ctx.strokeStyle = ACCENT;
+        ctx.lineWidth = px(1.7);
+        ctx.stroke();
+      } else if (hd.kind === 'radius') {
+        ctx.beginPath();
+        ctx.arc(hd.p.x, hd.p.y, px(5.2), 0, Math.PI * 2);
+        ctx.fillStyle = PAPER;
+        ctx.fill();
+        ctx.strokeStyle = ACCENT;
+        ctx.lineWidth = px(1.7);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(hd.p.x, hd.p.y, px(1.7), 0, Math.PI * 2);
+        ctx.fillStyle = ACCENT;
+        ctx.fill();
+      } else if (hd.kind === 'scale') {
+        const s = px(9);
+        ctx.beginPath();
+        ctx.roundRect(hd.p.x - s / 2, hd.p.y - s / 2, s, s, px(2.6));
+        ctx.fillStyle = PAPER;
+        ctx.fill();
+        ctx.strokeStyle = ACCENT;
+        ctx.lineWidth = px(1.5);
+        ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.arc(hd.p.x, hd.p.y, px(8), 0, Math.PI * 2);
+        ctx.fillStyle = PAPER;
+        ctx.fill();
+        ctx.strokeStyle = ACCENT;
+        ctx.lineWidth = px(1.6);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(hd.p.x, hd.p.y, px(3.6), rad(-50), rad(200), false);
+        ctx.strokeStyle = ACCENT;
+        ctx.lineWidth = px(1.5);
+        ctx.stroke();
+        const tipA = rad(200);
+        const tip = { x: hd.p.x + Math.cos(tipA) * px(3.6), y: hd.p.y + Math.sin(tipA) * px(3.6) };
+        ctx.beginPath();
+        ctx.moveTo(tip.x, tip.y);
+        ctx.lineTo(tip.x - px(3.4), tip.y + px(0.6));
+        ctx.moveTo(tip.x, tip.y);
+        ctx.lineTo(tip.x + px(0.4), tip.y + px(3.4));
+        ctx.stroke();
+      }
+    }
+    // circle centre marker
+    if (item.kind === 'circle') {
+      const c = item.points[0];
+      if (c) {
+        ctx.strokeStyle = 'rgba(207, 90, 30, 0.7)';
+        ctx.lineWidth = px(1.2);
+        ctx.beginPath();
+        ctx.moveTo(c.x - px(4), c.y);
+        ctx.lineTo(c.x + px(4), c.y);
+        ctx.moveTo(c.x, c.y - px(4));
+        ctx.lineTo(c.x, c.y + px(4));
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  private drawSnap(ctx: CanvasRenderingContext2D, p: Vec2): void {
+    const px = (n: number): number => n / this.view.scale;
+    const s = px(5.5);
+    ctx.save();
+    ctx.strokeStyle = ACCENT;
+    ctx.lineWidth = px(1.7);
+    ctx.strokeRect(p.x - s, p.y - s, s * 2, s * 2);
+    ctx.restore();
+  }
+
+  private drawSnapLabel(ctx: CanvasRenderingContext2D, snap: SnapResult): void {
+    const s = this.view.toScreen(snap.p.x, snap.p.y);
+    const text = snap.label;
+    ctx.save();
+    ctx.font = '600 11px system-ui, -apple-system, sans-serif';
+    const tw = ctx.measureText(text).width;
+    const cw = this.canvas.clientWidth;
+    const ch = this.canvas.clientHeight;
+    let x = s.x + 13;
+    let y = s.y + 13;
+    const bw = tw + 14;
+    if (x + bw > cw - 6) x = s.x - 13 - bw;
+    if (y + 20 > ch - 6) y = s.y - 13 - 20;
+    ctx.fillStyle = 'rgba(255, 253, 249, 0.96)';
+    ctx.strokeStyle = 'rgba(207, 90, 30, 0.45)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(x, y, bw, 19, 6);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#9c3f0f';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, x + 7, y + 10);
+    ctx.restore();
+  }
+
+  private drawHead(ctx: CanvasRenderingContext2D): void {
+    if (!this.grbl?.isConnected) return;
+    const pos = this.grbl.status.wpos ?? this.grbl.status.mpos;
+    if (!pos) return;
+    const px = (n: number): number => n / this.view.scale;
+    const r = px(7);
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(pos.x, pos.y, r, 0, Math.PI * 2);
+    ctx.moveTo(pos.x - r * 2, pos.y);
+    ctx.lineTo(pos.x - r * 0.4, pos.y);
+    ctx.moveTo(pos.x + r * 0.4, pos.y);
+    ctx.lineTo(pos.x + r * 2, pos.y);
+    ctx.moveTo(pos.x, pos.y - r * 2);
+    ctx.lineTo(pos.x, pos.y - r * 0.4);
+    ctx.moveTo(pos.x, pos.y + r * 0.4);
+    ctx.lineTo(pos.x, pos.y + r * 2);
+    ctx.strokeStyle = 'rgba(255,255,255,0.92)';
+    ctx.lineWidth = px(3.6);
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(31,122,140,0.98)';
+    ctx.lineWidth = px(1.6);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  private updateHoverSnap(): void {
+    const activeDrag = !!this.gesture && this.gesture.type !== 'pan' && this.gesture.type !== 'pinch';
+    if (activeDrag) return;
+    const creating = this.section === 'draw' && (this.draft !== null || this.tool !== 'select');
+    if (
+      creating &&
+      this.hoverWorld &&
+      !this.panning() &&
+      !this.pointers.size &&
+      !(this.hoverScreen && this.closeCandidate(this.hoverScreen))
+    ) {
+      this.snapShown = this.createSnap(this.hoverWorld).snap;
+    } else {
+      this.snapShown = null;
+    }
+  }
+
+  // ================================================================ overlay (pills, ghosts, popover, draft bar)
+
+  private placeOverlay(el: HTMLElement, x: number, y: number): void {
+    const cw = this.stage.clientWidth;
+    const ch = this.stage.clientHeight;
+    const ew = el.offsetWidth;
+    const eh = el.offsetHeight;
+    const px = Math.min(cw - ew / 2 - 8, Math.max(ew / 2 + 8, x));
+    const py = Math.min(ch - eh / 2 - 8, Math.max(eh / 2 + 8, y));
+    el.style.left = `${Math.round(px)}px`;
+    el.style.top = `${Math.round(py)}px`;
+  }
+
+  private updateOverlay(): void {
+    const v = this.view;
+    const d = this.draft;
+    let pillTarget: PillTarget | null = null;
+    let pillWorld: Vec2 | null = null;
+    let pillText = '';
+    const ghosts: GhostSpec[] = [];
+
+    if (d && !this.editor) {
+      if (d.kind === 'polygon' || d.kind === 'line') {
+        const pts = d.points;
+        if (pts.length >= 2) {
+          const k = pts.length - 1;
+          const info = segmentInfo(pts.length >= 3 ? pts[k - 2] : null, pts[k - 1], pts[k]);
+          pillTarget = { type: 'draft' };
+          pillWorld = midOf(pts[k - 1], pts[k]);
+          pillText = segText(info.len, info.ang, info.first);
+        }
+        const hovering = !!this.hoverWorld && !this.panning() && !this.editor && !this.pointers.size;
+        if (hovering && this.hoverWorld) {
+          const close =
+            d.kind === 'polygon' && !!this.hoverScreen && this.closeCandidate(this.hoverScreen) && pts.length >= 3;
+          if (close) {
+            ghosts.push({ text: 'Close shape', world: midOf(pts[pts.length - 1], pts[0]), dy: -20 });
+          } else if (d.kind === 'polygon' || pts.length < 2) {
+            const q = this.createSnap(this.hoverWorld).p;
+            const last = pts[pts.length - 1];
+            const info = segmentInfo(pts.length >= 2 ? pts[pts.length - 2] : null, last, q);
+            if (info.len >= 0.3) {
+              ghosts.push({ text: segText(info.len, info.ang, info.first), world: midOf(last, q), dy: -20 });
+            }
+          }
+        }
+      } else if (d.kind === 'circle') {
+        if (this.hoverWorld && !this.panning() && !this.pointers.size) {
+          const q = this.createSnap(this.hoverWorld).p;
+          const r = dist(d.center, q);
+          if (r >= 0.5) ghosts.push({ text: `R ${fmtNum(r, 1)} mm`, world: midOf(d.center, q), dy: -20 });
+        }
+      } else if (this.hoverWorld && !this.panning() && !this.pointers.size) {
+        // premade shapes: live size while hovering the second corner
+        const q = this.createSnap(this.hoverWorld).p;
+        const pts = shapePreview(d.shape, d.start, q);
+        if (pts) {
+          let cx = 0;
+          let cy = 0;
+          for (const p of pts) {
+            cx += p.x;
+            cy += p.y;
+          }
+          cx /= pts.length;
+          cy /= pts.length;
+          const dx = Math.abs(q.x - d.start.x);
+          const dy = Math.abs(q.y - d.start.y);
+          const text =
+            d.shape === 'rect'
+              ? `${fmtNum(dx, 1)} × ${fmtNum(dy, 1)} mm`
+              : d.shape === 'square'
+                ? `${fmtNum(Math.max(dx, dy), 1)} × ${fmtNum(Math.max(dx, dy), 1)} mm`
+                : `sides ${fmtNum(dist(d.start, q), 1)} mm`;
+          ghosts.push({ text, world: { x: cx, y: cy }, dy: -22 });
+        }
+      }
+    }
+
+    if (!d && !this.editor && this.vertexSel) {
+      const item = findItem(this.doc, this.vertexSel.itemId);
+      if (item && item.kind === 'polygon' && item.id === this.selectedId) {
+        const info = this.segInfo({ type: 'vertex', itemId: item.id, index: this.vertexSel.index });
+        if (info) {
+          pillTarget = { type: 'vertex', itemId: item.id, index: this.vertexSel.index };
+          pillWorld = info.anchor;
+          pillText = segText(info.len, info.ang, info.first);
+        }
+      }
+    }
+
+    // triangle-tool polygons: an angle/size pill on the base edge (tap to adjust the base heading & side)
+    const reshaping =
+      !!this.gesture && (this.gesture.type === 'vertex' || this.gesture.type === 'scale' || this.gesture.type === 'rotate');
+    if (!d && !this.editor && !this.vertexSel && !reshaping && this.section === 'draw' && this.selectedId) {
+      const item = findItem(this.doc, this.selectedId);
+      if (item && isEqui(item)) {
+        pillTarget = { type: 'equi', itemId: item.id };
+        pillWorld = midOf(item.points[0], item.points[1]);
+        pillText = `∠ ${fmtNum(baseAngle(item), 1)}° · ${fmtNum(baseSide(item), 1)} mm`;
+      }
+    }
+
+    const g = this.gesture;
+    if (g && !this.editor) {
+      if (g.type === 'vertex') {
+        const item = findItem(this.doc, g.itemId);
+        if (item && item.kind === 'polygon') {
+          const pts = item.points;
+          const n = pts.length;
+          const i = g.index;
+          if (n >= 3 && pts[i] && pts[(i - 1 + n) % n] && pts[(i + 1) % n]) {
+            const prev = pts[(i - 1 + n) % n];
+            const cur = pts[i];
+            const next = pts[(i + 1) % n];
+            const prev2 = pts[(i - 2 + n) % n];
+            const inc = segmentInfo(prev2, prev, cur);
+            ghosts.push({ text: segText(inc.len, inc.ang), world: midOf(prev, cur), dy: -22 });
+            const outc = segmentInfo(prev, cur, next);
+            ghosts.push({ text: segText(outc.len, outc.ang), world: midOf(cur, next), dy: -22 });
+          }
+        } else if (item && item.kind === 'line' && item.points.length === 2) {
+          const [a, b] = item.points;
+          const info = segmentInfo(null, a, b);
+          ghosts.push({ text: segText(info.len, info.ang, true), world: midOf(a, b), dy: -22 });
+        }
+      } else if (g.type === 'rotate') {
+        const item = findItem(this.doc, g.itemId);
+        if (item) {
+          const b = itemBBox(item);
+          const ang = item.kind === 'line' ? lineAngle(item) : item.rotation;
+          ghosts.push({ text: `${fmtNum(ang, 1)}°`, world: { x: b.cx, y: b.maxY + ROTATE_OFFSET_PX / v.scale }, dy: -18 });
+        }
+      } else if (g.type === 'scale') {
+        const item = findItem(this.doc, g.itemId);
+        if (item) {
+          const b = itemBBox(item);
+          ghosts.push({ text: `${fmtNum(b.w, 1)} × ${fmtNum(b.h, 1)} mm`, world: { x: b.cx, y: b.maxY }, dy: -20 });
+        }
+      } else if (g.type === 'radius') {
+        const item = findItem(this.doc, g.itemId);
+        if (item && item.kind === 'circle' && item.points[0]) {
+          const c = item.points[0];
+          const r = item.radius ?? 1;
+          ghosts.push({ text: `R ${fmtNum(r, 1)} mm`, world: { x: c.x + r, y: c.y }, dy: -22 });
+        }
+      }
+    }
+
+    // pill
+    if (pillTarget && pillWorld && !this.editor) {
+      this.pill.hidden = false;
+      this.pill.textContent = pillText;
+      const s = v.toScreen(pillWorld.x, pillWorld.y);
+      this.placeOverlay(this.pill, s.x, s.y - 20);
+      this.pillTarget = pillTarget;
+    } else {
+      this.pill.hidden = true;
+      this.pillTarget = null;
+    }
+
+    // ghosts
+    for (let i = 0; i < this.ghosts.length; i++) {
+      const el = this.ghosts[i];
+      const spec = ghosts[i];
+      if (!spec) {
+        el.hidden = true;
+        continue;
+      }
+      el.hidden = false;
+      el.textContent = spec.text;
+      const s = v.toScreen(spec.world.x, spec.world.y);
+      this.placeOverlay(el, s.x, s.y + spec.dy);
+    }
+
+    // popover
+    const ed = this.editor;
+    if (ed) {
+      this.popover.hidden = false;
+      const sa = v.toScreen(ed.anchor.x, ed.anchor.y);
+      const ax = sa.x;
+      const ay = sa.y - 20;
+      const cw = this.stage.clientWidth;
+      const ch = this.stage.clientHeight;
+      const pw = this.popover.offsetWidth || 248;
+      const ph = this.popover.offsetHeight || 92;
+      const left = clamp(ax - pw / 2, 8, Math.max(8, cw - pw - 8));
+      let top = ay - ph - 16;
+      if (top < 8) top = Math.min(ch - ph - 8, ay + 30);
+      this.popover.style.left = `${Math.round(left)}px`;
+      this.popover.style.top = `${Math.round(top)}px`;
+    } else {
+      this.popover.hidden = true;
+    }
+
+    // draft bar
+    if (d) {
+      this.draftbar.hidden = false;
+      if (d.kind === 'polygon') {
+        const n = d.points.length;
+        this.draftText.textContent =
+          n >= 3 ? 'Tap the first point or Close shape' : `Polygon · ${n} point${n === 1 ? '' : 's'}`;
+        this.draftUndoBtn.hidden = false;
+        this.draftUndoBtn.disabled = n === 0;
+        this.draftFinishBtn.hidden = false;
+        this.draftFinishBtn.textContent = 'Close shape';
+        this.draftFinishBtn.disabled = n < 3;
+      } else if (d.kind === 'line') {
+        // a line finishes on its second tap; the draft only ever holds the first point
+        this.draftText.textContent = 'Line · tap the end point';
+        this.draftUndoBtn.hidden = true;
+        this.draftFinishBtn.hidden = true;
+      } else if (d.kind === 'circle') {
+        this.draftText.textContent = 'Circle · tap to set the radius';
+        this.draftUndoBtn.hidden = true;
+        this.draftFinishBtn.hidden = true;
+      } else {
+        const name = d.shape === 'triangle' ? 'Triangle' : d.shape === 'square' ? 'Square' : 'Rectangle';
+        const what =
+          d.shape === 'triangle'
+            ? 'tap the other base corner'
+            : d.shape === 'square'
+              ? 'tap to set its size'
+              : 'tap the opposite corner';
+        this.draftText.textContent = `${name} · ${what}`;
+        this.draftUndoBtn.hidden = true;
+        this.draftFinishBtn.hidden = true;
+      }
+    } else {
+      this.draftbar.hidden = true;
+    }
+  }
+}

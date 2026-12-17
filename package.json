@@ -1,0 +1,24 @@
+{
+  "name": "loom",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Loom — a string-art drawing studio for GRBL laser engravers",
+  "scripts": {
+    "dev": "vite --host",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host",
+    "test": "vitest run",
+    "e2e": "node scripts/e2e.mjs",
+    "fonts": "node scripts/build-fonts.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "hersheytext": "^2.0.0",
+    "opentype.js": "^2.0.2",
+    "playwright-core": "^1.66.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.4",
+    "vitest": "^5.1.2"
+  }
+}

@@ -1,0 +1,262 @@
+# Loom — string-art studio
+
+A small vector studio for string-art laser engraving. Draw precise polygons,
+circles and lines on a true-scale sheet, fill closed shapes with woven string
+patterns, compose an ordered burn list with per-pass laser settings, and plot
+it on a GRBL diode laser.
+
+Everything runs in the browser (Chrome / Edge, desktop or Android). No server,
+no accounts. v1 of the project (the photo-based Laser Studio) stays untouched
+one folder up.
+
+```
+Draw  →  Layout  →  Laser
+```
+
+## Run
+
+```bash
+npm install
+npm run dev        # http://localhost:5173 (or -- --port 5174)
+npm run build      # static site in dist/
+npm test           # geometry / pattern / snapping / g-code / history / expr tests
+npm run e2e        # optional: drives real Chrome headless, saves screenshots
+```
+
+The end-to-end script uses the locally installed Chrome
+(`C:/Program Files/Google/Chrome/Application/chrome.exe` by default; override
+with `CHROME_PATH`, `LOOM_URL`, `LOOM_SHOTS`). It expects a dev server on
+port 5174 (`npm run dev -- --port 5174`).
+
+## Hosting (GitHub Pages)
+
+The folder is a ready-to-push git repository with a GitHub Actions workflow
+(`.github/workflows/deploy.yml`): every push to `main` builds the app and
+publishes `dist/` to GitHub Pages at `https://<username>.github.io/loom/`
+(HTTPS included — needed for Web Serial). Step-by-step instructions for
+creating the repo, pushing and switching Pages on are in [DEPLOY.md](DEPLOY.md).
+
+## The sheet is the machine bed
+
+The canvas is your work area in **millimetres**, origin at the bottom-left,
++Y up — the same frame GRBL uses. What you see is where the laser fires. The
+work-area size is editable at the bottom of the **Laser** section.
+
+## Draw
+
+Tools float top-left (shortcuts **V** select · **P** polygon · **C** circle ·
+**L** line · **T** text), and the shapes button opens a small flyout with
+**Square**, **Rectangle** and **Triangle** tools. Drag empty space to pan,
+wheel / pinch to zoom; the magnet button toggles catching (snapping).
+
+- **Polygon** — tap points one by one. The pill on the last segment shows its
+  length and its angle relative to the previous segment — always the *smaller*
+  angle (0–180°), which is the interior corner on convex shapes; the very first
+  segment shows its signed heading from +X instead (`+` = left /
+  counter-clockwise). Tap the pill to type exact values; **⇄ Flip** measures the
+  same angle on the other side of the previous segment. Tap the first point (a
+  ring marks it and a dotted preview line runs back to it) or **Close shape** /
+  Enter to finish; Backspace removes the last point.
+- **Square · Rectangle · Triangle** — tap two corners. Square takes its side
+  from the larger delta toward the second corner; Rectangle spans both corners;
+  Triangle is equilateral on the base with the apex placed to the left of the
+  base direction. A live size preview follows the pointer; each result is an
+  ordinary polygon you can reshape or fill. A triangle keeps an **angle / size
+  tool**: a pill on its base edge shows `∠ heading · side` and opens a small
+  editor for the **Side** (mm) and **Base angle** (relative to the canvas +X
+  axis); both values are also in the inspector (Base angle / Side) and turn or
+  scale the triangle evenly around its own centre.
+- **Circle** — tap the centre, then a point on the rim. Radius stays editable
+  (drag the rim handle or type it in the inspector).
+- **Line** — tap two points; it finishes on the second tap. Edit it afterwards
+  precisely with the Length / Angle fields.
+- **Text** — tap the sheet to place a text item; the content field in the
+  inspector is focused so you can type straight away (multi-line with Enter,
+  Ctrl+Enter leaves the field; one undo reverts the whole edit). Text stays
+  editable: content, **Align** (Left / Center / Right relative to the anchor —
+  matters for multi-line text), one of six font arts, size, letter spacing,
+  line spacing and **Style: Outline / Filled**.
+  - Font arts: **Engrave** (Hershey single-stroke engraving font — crisp
+    line-burned strokes, no fill), **Sans** (Poppins SemiBold), **Serif**
+    (DM Serif Display), **Script** (Great Vibes), **Display** (Bungee) and
+    **Mono** (Space Mono Bold). All are bundled offline as vector outlines
+    (see `FONT-LICENSES.md`); letters, digits, punctuation and common accents
+    are included.
+  - **Outline** traces the glyph contours (double-line hollow letters; strokes
+    for Engrave). **Filled** renders solid letters on the sheet and burns them
+    with **solid hatch lines** in the laser/layout job — **Fill direction**
+    picks **Horizontal**, **Vertical** or **Diagonal** (45°) lines, and **Fill
+    spacing** sets the distance between lines (mm). Hatch lines stay aligned
+    to the text frame (they turn with the text) and respect letter holes
+    (`o`, `a`, `B` …) in every direction.
+  - Drag the body to move, the corner squares scale size/letter spacing evenly,
+    the knob rotates. X / Y is the centre of the text block; Size is the em
+    height in mm. The textbox's corners, centre and the **centre of each box
+    edge** are snap points: they catch other shapes while the text moves, and
+    other shapes can land on them.
+- **Editing** — select a shape: drag its body to move, drag vertices to
+  reshape, drag the corner squares to scale uniformly, the knob to rotate
+  (15° steps while snapping is on). Tap a polygon vertex to show the pill of
+  its incoming segment again. The inspector has numeric fields for position,
+  size, rotation / radius / length / angle, plus name, string pattern and
+  colour (colour sits below the pattern, just above Duplicate / Delete).
+- **Number fields take little sums and arrow steps** — anywhere a number is
+  accepted you can type an expression: `123+10`, `30+15`, `2000*2`, `120/4`,
+  `(50-10)*2`, `-1.5`, and a decimal comma (`12,5`). Enter applies and shows
+  the result; anything incomplete or invalid simply snaps back. **↑ / ↓** in a
+  number field (and in the pill editor) step the value by ±1.
+- **Catching** — points of interest win over edges: polygon corners, centres
+  and edge midpoints, circle centres and quadrants, line endpoints and
+  midpoints, text box corners, centre and edge centres, the sheet origin and
+  corners. "On edge" catches anywhere on a polygon edge, line or circumference
+  with a smaller aperture. With no point of interest in reach, the cursor
+  rounds to whole millimetres.
+  - While **moving a whole shape**, every point of interest of the moving
+    shape is tested — corners, centres, circle quadrants and the midpoints of
+    every polygon edge and line (text: corners, centre and edge centres) — so
+    any of them can land on another shape's corner, centre, midpoint or edge.
+    **Midpoint / corner / centre catches always beat an "On edge" catch**,
+    even if the edge is closer; the grabbed point gets priority among the
+    points of interest and may settle on the mm grid when nothing catches.
+- **String pattern** — any polygon or circle can be filled: a switch next to
+  the "String pattern" caption turns the weave on and off. Number of strings N
+  (3–400 on the slider; typing can go well beyond it, up to 10000), factor T
+  (integer or fractional), rotate (shifts the weave along the outline), bleed
+  (`+` grows the frame past the edge, `−` pulls it inside; ±5 mm). Strings that
+  would leave a concave shape are clipped to it. N and T are independent: T
+  can exceed N (it simply wraps).
+- **Copy / paste / cut / duplicate** — Ctrl+C, Ctrl+X (cut = copy + delete the
+  shape and its layout rows), Ctrl+V, Ctrl+D (copies land 10 mm down-right).
+  Arrow keys nudge the selection 1 mm (Shift: 10 mm).
+- **Undo / redo** — toolbar buttons or Ctrl+Z / Ctrl+Shift+Z. Continuous edits
+  (drags, slider scrubs) count as one step. The sheet autosaves to
+  `localStorage` after every change.
+- **Load an example** fills the sheet with a ready-made cardioid circle and a
+  patterned polygon, plus a 4-row layout — Undo brings your own sheet back.
+
+## Project menu (top bar)
+
+The ☰ button holds **Save project** (downloads `loom-YYYYMMDD-HHMM.json`
+with the sheet, shapes, patterns and layout), **Export SVG…**, **Open
+project…** (opens a saved file; anything invalid is rejected untouched; a
+valid open is one undoable step), **Load an example** and **New sheet**.
+
+**Export SVG…** offers two flavours (or `loom-job-…svg` / `loom-drawing-…svg`
+file names):
+
+- **Layout job** — exactly the geometry the laser will draw, in layout order
+  as `<g data-op="…" data-item="…" data-power="…" data-speed="…"
+  data-passes="…">` groups with a readable `<title>`; the button is disabled
+  while the layout is empty.
+- **Whole drawing** — every shape on the sheet as seen in Draw: shapes with
+  their pattern and outline paths, lines, and text either as traced contours
+  (Outline, strokes for Engrave) or as solid filled glyph outlines (Filled).
+
+Both files are in millimetres (`width="…mm" height="…mm" viewBox="0 0 W H"`),
+use the machine coordinates with a single `translate(0 H) scale(1 -1)` group
+so +Y stays up, stroke with each item's colour and use `fill="none"` for
+stroke geometry; text fill uses `fill-rule="nonzero"` so holes stay open.
+
+## Laser layout
+
+The layout list is the only place laser settings live: the drawing is pure
+geometry, the layout is the job ticket, top to bottom.
+
+- **Add from drawing** — a filled shape offers **Pattern** and **Outline**
+  (an unfilled shape only Outline, a line only Line), plus **Both** for a
+  patterned shape: it adds the pattern row first and its outline right after
+  as one undoable step. Text offers **Fill** (solid hatch), **Outline** (trace
+  the contours / strokes) and **Both** (fill first, then outline); Engrave is
+  single-stroke, so it only offers Outline. Add the same shape twice to
+  engrave its fill and then its boundary; new rows start from the last
+  settings you typed.
+- **Add selected** — select a shape on the Layout sheet (the same selection the
+  Draw section uses) or click a row's name, then press **Add selected**: a
+  line or an unfilled shape is added straight away; a shape with a string
+  pattern offers **Pattern**, **Outline** or **Both** (pattern then outline,
+  together); text offers **Fill**, **Outline** or **Both**.
+- Each row: Power %, Speed mm/min, Passes (not for patterns — patterns always
+  run once). The estimated duration per row and total update live.
+- **Reorder** by dragging the grip (works with mouse and touch, auto-scrolls
+  the panel). **Remove** with the ×.
+- **Multi-select** — tick several rows and the batch bar appears: fill any of
+  Power / Speed / Passes and **Apply** sets it on every ticked row at once
+  (blank fields are left alone; passes skip pattern rows), or press
+  **Delete N** to remove all ticked rows in one undoable step. The **×** in the
+  batch header clears the ticks (*Select all* / *None* above the list do the
+  same for every row). Leaving the Layout section clears the ticks (the
+  selected shape itself stays selected for Draw).
+- Rows stay linked to their shape: edit the shape and the job follows; delete
+  the shape and its rows go too (undo restores everything).
+
+## Laser control
+
+The Laser sheet shows **only what will be plotted**: pattern rows draw just
+their strings, outline rows just the border (or the text contours), fill rows
+just the hatch lines inside text, line rows the line — nothing else from the
+drawing appears.
+
+- **Connect USB** opens the Web Serial port picker (GRBL, 115200 8N1).
+  **Simulator** runs a built-in GRBL-ish controller so the whole flow works
+  without hardware. `$32=1` (laser mode) is enabled automatically on connect.
+- **Origin** — the sheet's bottom-left corner is work zero. Jog the head to
+  where that corner should be on the bed and press **Zero here**. With **Go to
+  point** armed, tapping the sheet sends the head there. The teal crosshair is
+  the live head position.
+- **Frame box** traces the job's bounding box with the laser off. **Trace 2 %**
+  follows every outline in the layout at 2 % power (confirm first).
+- **Plot** shows a summary (entries, estimated time, size, outside-work-area
+  warning) and streams the job: progress, Pause / Resume, Stop (soft reset),
+  estimated remaining time, screen wake lock.
+- Outlines and lines honour their pass count (the loop is repeated); travel
+  between strings is ordered nearest-neighbour to save air time. The G-code is
+  `G21 G90 M5`, `M4 S<power>` per entry, `G0` moves and `G1` feeds, ending in
+  `M5`.
+
+## Android
+
+Web Serial requires HTTPS. Host the built `dist/` on any static HTTPS host (or
+use `adb reverse` + localhost). Chrome for Android only exposes Web Serial on
+devices/ROMs that provide the new Android serial stack; if the app reports
+that Web Serial is unavailable, the simulator still covers the whole workflow.
+
+## Safety
+
+Class 4, 450 nm laser. Wear goggles, close the lid, and never leave a running
+job alone. The app's pause/stop are conveniences, not a safety interlock.
+
+## Not there yet
+
+- No ellipse/arc G-code (circles and curves are sampled to short chords; fine
+  for engraving).
+- Text cannot be string-pattern filled (use solid hatch or outline); importing
+  your own `.ttf`/`.otf` font is not built in yet.
+- Drawing selection is single-shape; multi-select exists only in the layout.
+- No G-code file export, SVG import, cut tabs, or cloud/import of anything but
+  Loom's own JSON project files and the SVG export.
+- Real hardware is still untested; start with **Frame box**, then **Trace 2 %**,
+  then a low-power plot on scrap.
+
+## Layout of the code
+
+```
+src/
+  geometry.ts   points, rings, clipping, offsetting, arc-length perimeter
+  pattern.ts    the weave: start = i/N + phase, end = (T·i/N) + phase
+  doc.ts        shapes, layout entries, transforms, demo, sanitise, pattern cache
+  snap.ts       catching: points of interest → edges → mm grid; moving-shape snap
+  expr.ts       arithmetic for number fields (123+10, 2*(3+4), 12,5 …)
+  fonts.ts      font arts: glyph outline layout, contour segments, solid hatch
+  fontData.ts   generated glyph data (scripts/build-fonts.mjs → npm run fonts)
+  gcode.ts      job / frame / trace builders, jobOps (what the Laser sheet draws)
+  svg.ts        SVG export: the layout job or the whole drawing (mm, y-up flip)
+  history.ts    undo with gesture coalescing
+  view.ts       mm ↔ screen viewport (y-up)
+  machine/      GRBL controller, Web Serial transport, simulator
+  app.ts        state, gestures, rendering, overlays, project files, laser job
+  ui/           DOM helpers, icons, inspector / layout / laser panels
+  style.css     paper theme
+scripts/
+  build-fonts.mjs  extracts glyphs from OFL fonts + Hershey data into fontData.ts
+  e2e.mjs          Playwright-core end-to-end checks + screenshots
+```
