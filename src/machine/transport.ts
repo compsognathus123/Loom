@@ -7,6 +7,8 @@ export interface Transport {
   close(): Promise<void>;
   write(data: Uint8Array): Promise<void>;
   onData(cb: (text: string) => void): void;
+  /** Optional hard reset via DTR/RTS, only used as a connect fallback. */
+  pulseReset?(): Promise<void>;
 }
 
 interface SerialPortLike {
@@ -66,16 +68,21 @@ export class WebSerialTransport implements Transport {
       flowControl: 'none',
       bufferSize: 1024,
     });
-    // Pulse DTR to reset Arduino-style boards into a clean boot state.
+    // Listen immediately: a board that resets on port open prints its banner right away.
+    // Control lines are left at the browser default so already-running controllers are not rebooted.
+    this.closing = false;
+    void this.readLoop();
+  }
+
+  /** Hard-reset Arduino/ESP-style boards by pulsing DTR (fallback when a silent controller doesn't answer). */
+  async pulseReset(): Promise<void> {
     try {
       await this.port.setSignals?.({ dataTerminalReady: false, requestToSend: false });
-      await sleep(60);
-      await this.port.setSignals?.({ dataTerminalReady: true, requestToSend: true });
+      await sleep(80);
+      await this.port.setSignals?.({ dataTerminalReady: true, requestToSend: false });
     } catch {
       /* not all platforms implement setSignals */
     }
-    this.closing = false;
-    void this.readLoop();
   }
 
   private async readLoop(): Promise<void> {

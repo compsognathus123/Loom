@@ -1,4 +1,4 @@
-import { encoder, type Transport } from './transport';
+import { encoder, sleep, type Transport } from './transport';
 
 export type GrblState =
   | 'offline'
@@ -107,18 +107,36 @@ export class GrblController {
     this.bannerSeen = false;
     this.status = { ...this.status, state: 'unknown', wpos: null, mpos: null };
     this.emitStatus();
-    try {
+    // 1) Talk to the controller as it is — no reboot if it is already awake.
+    //    (Many boards greet with a banner right after the port opens, or answer `?` directly.)
+    let alive = await this.waitForBanner(900).then(() => true).catch(() => false);
+    if (!alive) alive = await this.probe(900);
+    if (!alive) {
+      // 2) Silent: soft reset with Ctrl-X. GRBL answers with a fresh banner.
       await this.writeRaw('\x18');
-      await this.waitForBanner(5000);
-    } catch {
-      const ok = await this.probe();
-      if (!ok) {
-        await this.transport.close().catch(() => undefined);
-        this.connected = false;
-        throw new Error(
-          'No answer from the controller. Is the laser powered on and the USB cable connected? GRBL needs 115200 baud.',
-        );
+      alive = await this.waitForBanner(1500).then(() => true).catch(() => false);
+      if (!alive) alive = await this.probe(900);
+    }
+    if (!alive) {
+      // 3) Last resort: pulse DTR/RTS (hard reset) and try once more.
+      try {
+        await this.transport.pulseReset?.();
+      } catch {
+        /* ignore */
       }
+      await sleep(250);
+      await this.writeRaw('\x18');
+      alive = await this.waitForBanner(1800).then(() => true).catch(() => false);
+      if (!alive) alive = await this.probe(900);
+    }
+    if (!alive) {
+      await this.transport.close().catch(() => undefined);
+      this.connected = false;
+      this.status = { ...this.status, state: 'offline' };
+      this.emitStatus();
+      throw new Error(
+        'No answer from the controller. Is the laser powered on and the USB cable connected? GRBL needs 115200 baud.',
+      );
     }
     try {
       await this.readSettings();
@@ -129,9 +147,9 @@ export class GrblController {
     await this.writeRaw('?');
   }
 
-  private async probe(): Promise<boolean> {
+  private async probe(timeoutMs = 2500): Promise<boolean> {
     return new Promise<boolean>((resolve) => {
-      const timer = setTimeout(() => resolve(false), 2500);
+      const timer = setTimeout(() => resolve(false), timeoutMs);
       this.statusWaiters.push(() => {
         clearTimeout(timer);
         resolve(true);
@@ -154,15 +172,23 @@ export class GrblController {
     });
   }
 
-  private async readSettings(): Promise<void> {
+  /** Read all `$$` EEPROM settings from the controller on demand. */
+  async readSettingsNow(): Promise<Map<number, number>> {
+    if (!this.connected) throw new Error('Not connected');
     const map = new Map<number, number>();
     this.collecting = map;
     try {
       await this.send('$$');
     } finally {
       this.collecting = null;
-      this.status.settings = map;
     }
+    this.status = { ...this.status, settings: map };
+    this.emitStatus();
+    return map;
+  }
+
+  private async readSettings(): Promise<void> {
+    const map = await this.readSettingsNow();
     if (map.get(32) !== 1) {
       try {
         await this.send('$32=1');
@@ -171,6 +197,12 @@ export class GrblController {
       } catch {
         this.onLine?.('warning: could not enable laser mode ($32)');
       }
+    }
+    // Build info gives the firmware version even when no boot banner was printed
+    try {
+      await this.send('$I');
+    } catch {
+      /* optional */
     }
     this.emitStatus();
   }
@@ -339,6 +371,15 @@ export class GrblController {
       for (const w of waiters) w();
       return;
     }
+    if (line.startsWith('[VER:')) {
+      // $I build info, e.g. [VER:1.1h.20190825:] — supplies the version when there was no banner
+      const v = line.match(/\[VER:([0-9]+\.[0-9]+[a-zA-Z]?)/);
+      if (v && !this.status.version) {
+        this.status = { ...this.status, version: v[1] };
+        this.emitStatus();
+      }
+      return;
+    }
     if (line === 'ok') {
       const p = this.pending.shift();
       if (p) {
@@ -349,6 +390,13 @@ export class GrblController {
       return;
     }
     if (line.startsWith('error:')) {
+      const code = line.slice(6).trim();
+      // error:7 (EEPROM read failed) is a boot notice on many GRBL boards: GRBL carries
+      // on with default settings, so it must not abort a command or the job queue.
+      if (code === '7') {
+        this.onLine?.('error:7 — EEPROM read failed, using default settings');
+        return;
+      }
       const p = this.pending.shift();
       const err = new Error(`Controller rejected "${p?.line ?? ''}" (${line})`);
       if (p) {

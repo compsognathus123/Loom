@@ -5,16 +5,20 @@ export interface Vec2 {
 
 export type Kind = 'polygon' | 'circle' | 'line' | 'text';
 
+export type WeaveStyle = 'envelope' | 'star' | 'rose' | 'gear';
+
 export interface Pattern {
   /** number of strings / perimeter points */
   n: number;
-  /** multiplication factor (integer or fractional) */
+  /** multiplication factor (integer or fractional) — meaning depends on `style` */
   t: number;
   float: boolean;
   /** 0..1 shift along the perimeter */
   phase: number;
   /** outward bleed in mm */
   margin: number;
+  /** weave formula; older files without it mean 'envelope' */
+  style?: WeaveStyle;
 }
 
 export type TextStyle = 'outline' | 'fill';
@@ -67,10 +71,18 @@ export interface Entry {
   passes: number;
 }
 
+/** A break in the layout list: plotting stops here (laser off) until Continue is pressed. */
+export interface PauseItem {
+  id: string;
+  op: 'pause';
+}
+
+export type LayoutItem = Entry | PauseItem;
+
 export interface Doc {
   sheet: { w: number; h: number };
   items: Item[];
-  layout: Entry[];
+  layout: LayoutItem[];
   counters: Record<Kind, number>;
 }
 

@@ -14,7 +14,9 @@ import {
   COLORS,
 } from '../doc';
 import { FONTS, TEXT_LIMITS, fontInfo, isStrokeFont, normaliseHatchAngle, textStyleOf } from '../fonts';
-import type { Doc, Entry, Item, TextAlign, TextStyle } from '../types';
+import { WEAVE_STYLES, normaliseWeaveStyle, weaveStyleInfo } from '../pattern';
+import { webSerialAvailable } from '../machine/transport';
+import type { Doc, Entry, Item, TextAlign, TextStyle, WeaveStyle } from '../types';
 import {
   btnRow,
   button,
@@ -435,6 +437,18 @@ function drawPanel(app: App): HTMLElement[] {
     const p = item.pattern;
     out.push(secLabel('String pattern', toggleInput(!!p, (on) => app.togglePattern(on), 'String pattern')));
     if (p) {
+      const style = normaliseWeaveStyle(p.style);
+      const info = weaveStyleInfo(style);
+      out.push(h('span', 'flabel', 'Weave style'));
+      out.push(
+        segmented<WeaveStyle>(
+          WEAVE_STYLES.map((s) => ({ value: s.id, label: s.label })),
+          style,
+          (v) => app.setPatternStyle(v),
+          'weavestyle',
+        ),
+      );
+      out.push(note(info.hint, 'note fine'));
       let tCtl: ReturnType<typeof rangeField> | null = null;
       const nCtl = rangeField({
         label: 'Number of strings',
@@ -455,7 +469,7 @@ function drawPanel(app: App): HTMLElement[] {
         onCommit: () => app.commitEdit(),
       });
       tCtl = rangeField({
-        label: 'Factor T',
+        label: info.tLabel,
         min: 0,
         max: Math.max(p.n, Math.ceil(p.t), 2),
         step: p.float ? 0.1 : 1,
@@ -494,7 +508,7 @@ function drawPanel(app: App): HTMLElement[] {
       );
       out.push(
         note(
-          'Bleed grows the frame past the edge (+) or pulls it inside (−). Rotate shifts the weave along the outline; fractional T lets the endpoints drift.',
+          'Bleed grows the frame past the edge (+) or pulls it inside (−). Rotate shifts or turns the weave; fractional T lets values sit between whole steps.',
           'note fine',
         ),
       );
@@ -585,6 +599,57 @@ function miniField(
   return { el: wrap, input: inp };
 }
 
+/** Pointer-based drag reorder for one layout row (works with mouse and touch). */
+function attachReorder(row: HTMLElement, grip: HTMLButtonElement, list: HTMLElement, app: App): void {
+  // Listeners live on window: moving the row in the DOM would otherwise make
+  // Chromium drop the pointer capture on the grip.
+  grip.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    row.classList.add('dragging');
+    const panel = document.getElementById('panel');
+    const onMove = (ev: PointerEvent): void => {
+      if (ev.pointerId !== e.pointerId) return;
+      if (panel) {
+        const r = panel.getBoundingClientRect();
+        const edge = 48;
+        if (ev.clientY < r.top + edge) panel.scrollTop -= 12;
+        else if (ev.clientY > r.bottom - edge) panel.scrollTop += 12;
+      }
+      const rows = Array.from(list.querySelectorAll<HTMLElement>('.entry'));
+      let target: HTMLElement | null = null;
+      for (const r of rows) {
+        if (r === row) continue;
+        const b = r.getBoundingClientRect();
+        if (ev.clientY < b.top + b.height / 2) {
+          target = r;
+          break;
+        }
+      }
+      if (target) {
+        if (row.nextElementSibling !== target) list.insertBefore(row, target);
+      } else {
+        const last = rows[rows.length - 1];
+        if (last && last !== row) list.append(row);
+      }
+    };
+    const onUp = (ev: PointerEvent): void => {
+      if (ev.pointerId !== e.pointerId) return;
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      row.classList.remove('dragging');
+      const ids = Array.from(list.querySelectorAll<HTMLElement>('.entry'))
+        .map((el) => el.dataset.id ?? '')
+        .filter(Boolean);
+      app.setLayoutOrder(ids);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  });
+}
+
 function layoutPanel(app: App): HTMLElement[] {
   const out: HTMLElement[] = [];
   const doc: Doc = app.doc;
@@ -622,6 +687,19 @@ function layoutPanel(app: App): HTMLElement[] {
       ),
     );
     return out;
+  }
+
+  // a Pause row only makes sense between pieces: offer the button once there are two or more
+  const entryCount = doc.layout.filter((e) => e.op !== 'pause').length;
+  if (entryCount > 1) {
+    out.push(
+      button('Add pause', {
+        cls: 'ghost full small add-pause',
+        icon: 'pause',
+        onClick: () => app.addPauseToLayout(),
+      }),
+      note('A pause row stops plotting there — laser off — until you press Continue. Drag it anywhere between pieces.', 'note fine'),
+    );
   }
 
   const selCount = app.layoutSelection.size;
@@ -703,6 +781,32 @@ function layoutPanel(app: App): HTMLElement[] {
 
   const list = h('div', 'entries');
   for (const entry of doc.layout) {
+    if (entry.op === 'pause') {
+      // compact draggable break row
+      const row = h('div', 'entry pause-entry');
+      row.dataset.id = entry.id;
+      const top = h('div', 'entry-top');
+      const grip = h('button', 'grip');
+      grip.type = 'button';
+      grip.title = 'Drag to reorder';
+      grip.setAttribute('aria-label', 'Drag to reorder');
+      grip.innerHTML = iconSvg('grip', 18);
+      const ic = h('span', 'pause-ic');
+      ic.innerHTML = iconSvg('pause', 16);
+      const nm = h('span', 'pause-name');
+      nm.append(h('b', undefined, 'Pause'), h('em', undefined, 'waits for Continue'));
+      const rm = button('', {
+        cls: 'iconbtn ghost small',
+        icon: 'x',
+        title: 'Remove pause',
+        onClick: () => app.removeEntry(entry.id),
+      });
+      top.append(grip, ic, nm, rm);
+      row.append(top);
+      list.append(row);
+      attachReorder(row, grip, list, app);
+      continue;
+    }
     const item = app.doc.items.find((i) => i.id === entry.itemId);
     if (!item) continue;
     const row = h('div', `entry${app.layoutSelection.has(entry.id) ? ' checked' : ''}`);
@@ -772,55 +876,7 @@ function layoutPanel(app: App): HTMLElement[] {
 
     row.append(top, fields);
     list.append(row);
-
-    // drag to reorder (pointer based, works with mouse and touch).
-    // Listeners live on window: moving the row in the DOM would otherwise make
-    // Chromium drop the pointer capture on the grip.
-    grip.addEventListener('pointerdown', (e) => {
-      if (e.pointerType === 'mouse' && e.button !== 0) return;
-      e.preventDefault();
-      row.classList.add('dragging');
-      const panel = document.getElementById('panel');
-      const onMove = (ev: PointerEvent): void => {
-        if (ev.pointerId !== e.pointerId) return;
-        if (panel) {
-          const r = panel.getBoundingClientRect();
-          const edge = 48;
-          if (ev.clientY < r.top + edge) panel.scrollTop -= 12;
-          else if (ev.clientY > r.bottom - edge) panel.scrollTop += 12;
-        }
-        const rows = Array.from(list.querySelectorAll<HTMLElement>('.entry'));
-        let target: HTMLElement | null = null;
-        for (const r of rows) {
-          if (r === row) continue;
-          const b = r.getBoundingClientRect();
-          if (ev.clientY < b.top + b.height / 2) {
-            target = r;
-            break;
-          }
-        }
-        if (target) {
-          if (row.nextElementSibling !== target) list.insertBefore(row, target);
-        } else {
-          const last = rows[rows.length - 1];
-          if (last && last !== row) list.append(row);
-        }
-      };
-      const onUp = (ev: PointerEvent): void => {
-        if (ev.pointerId !== e.pointerId) return;
-        window.removeEventListener('pointermove', onMove);
-        window.removeEventListener('pointerup', onUp);
-        window.removeEventListener('pointercancel', onUp);
-        row.classList.remove('dragging');
-        const ids = Array.from(list.querySelectorAll<HTMLElement>('.entry'))
-          .map((el) => el.dataset.id ?? '')
-          .filter(Boolean);
-        app.setLayoutOrder(ids);
-      };
-      window.addEventListener('pointermove', onMove);
-      window.addEventListener('pointerup', onUp);
-      window.addEventListener('pointercancel', onUp);
-    });
+    attachReorder(row, grip, list, app);
   }
   out.push(list);
 
@@ -959,14 +1015,53 @@ function laserPanel(app: App): HTMLElement[] {
     );
   }
   out.push(cardEl);
+  if (connected) {
+    out.push(
+      btnRow(
+        button('Read EEPROM', {
+          cls: 'ghost',
+          icon: 'download',
+          title: 'Read $$ settings from the controller',
+          onClick: () => void app.readEeprom(),
+          disabled: app.isBusy(),
+        }),
+      ),
+    );
+    const settings = g!.status.settings;
+    if (settings.size) {
+      const details = h('details', 'eeprom');
+      details.append(h('summary', undefined, `EEPROM settings · ${settings.size} values`));
+      const pre = h('pre', 'eeprom-list');
+      pre.textContent = [...settings.entries()]
+        .sort((a, b) => a[0] - b[0])
+        .map(([k, v]) => `$${k}=${v}`)
+        .join('\n');
+      details.append(pre);
+      out.push(details);
+    } else {
+      out.push(note('No settings loaded yet — press <b>Read EEPROM</b> to fetch $$ from the controller.', 'note fine'));
+    }
+  }
+  if (!connected && !webSerialAvailable()) {
+    out.push(
+      note(
+        'This browser can’t talk to USB serial — open Loom in <b>Chrome or Edge</b> to connect the laser. The Simulator still works here.',
+        'warnline',
+      ),
+    );
+  }
 
   // ---- origin & jog
   out.push(secLabel('Position & origin'));
   out.push(
     note(
-      'The sheet’s bottom-left corner is work zero. Jog the head to where that corner should sit on the bed, then press <b>Zero here</b>.',
+      'The teal crosshair is the <b>sheet cursor</b>. <b>Zero here</b> makes the real head’s current position sheet 0, 0 — a software zero only, the controller is not changed. <b>Set cursor position</b> lets you tap where the real laser is right now.',
     ),
   );
+  const curLine = h('div', 'note fine cursor-pos');
+  curLine.dataset.cursorPos = '';
+  const cur0 = app.sheetCursor();
+  curLine.textContent = cur0 ? `Sheet cursor: ${fmtNum(cur0.x, 1)}, ${fmtNum(cur0.y, 1)} mm` : 'Sheet cursor: —';
   const jog = h('div', 'jogpad');
   const mk = (cls: string, label: string, axis: 'X' | 'Y', dir: number): HTMLButtonElement => {
     const b = button(label, { onClick: () => app.jog(axis, dir) });
@@ -983,14 +1078,27 @@ function laserPanel(app: App): HTMLElement[] {
       (v) => app.setJogStep(Number(v)),
     ),
   );
-  out.push(
+  out.push(curLine);
+  const originActions = h('div', 'origin-actions');
+  originActions.append(
+    button(app.cursorMode ? 'Tap sheet to position cursor' : 'Set cursor position', {
+      cls: app.cursorMode ? 'primary full' : 'soft full',
+      icon: 'select',
+      onClick: () => app.toggleCursorMode(),
+      disabled: !connected,
+    }),
     btnRow(
       button('Zero here', { cls: 'soft', icon: 'target', onClick: () => void app.zeroHere(), disabled: !connected }),
       button('Go to origin', { cls: 'ghost', icon: 'home', onClick: () => app.goToOrigin(), disabled: !connected }),
     ),
   );
+  out.push(originActions);
+  if (app.cursorMode) {
+    out.push(note('Tap the sheet where the real laser head is right now — only the software cursor moves, the machine stays put.', 'note fine'));
+  }
   out.push(
-    switchRow('Go to point', app.goMode, () => app.toggleGoMode()));
+    switchRow('Go to point', app.goMode, () => app.toggleGoMode()),
+  );
   if (app.goMode) {
     out.push(note('Tap anywhere on the sheet and the head travels there.', 'note fine'));
   }

@@ -119,12 +119,24 @@ wheel / pinch to zoom; the magnet button toggles catching (snapping).
     even if the edge is closer; the grabbed point gets priority among the
     points of interest and may settle on the mm grid when nothing catches.
 - **String pattern** — any polygon or circle can be filled: a switch next to
-  the "String pattern" caption turns the weave on and off. Number of strings N
-  (3–400 on the slider; typing can go well beyond it, up to 10000), factor T
-  (integer or fractional), rotate (shifts the weave along the outline), bleed
-  (`+` grows the frame past the edge, `−` pulls it inside; ±5 mm). Strings that
-  would leave a concave shape are clipped to it. N and T are independent: T
-  can exceed N (it simply wraps).
+  the "String pattern" caption turns the weave on and off. **Weave style**
+  picks the formula:
+  - **Envelope** — string i joins perimeter point i to point `T·i` (the classic
+    cardioid/nephroid family; integer T gives envelopes, fractional T drifts).
+  - **Star** — string i jumps T points along the outline (`i → i + T`): crisp
+    star polygons and rosettes (the field is called **Step T**).
+  - **Rose** — strings trace a rose curve `r = cos(T·θ)` around the centre of
+    the shape; T is the petal count (**Petals T**, try 4–7).
+  - **Gear** — one unbroken thread zigzags from the outer outline to a 0.55×
+    inner copy of it and back again, turning T times (**Twist T**, try 2–9):
+    gears and spools with a clean hole; every chord joins the next one end to
+    end. Switching style resets T to a preset that shows it off.
+  Number of strings N (3–400 on the slider; typing can go well beyond it, up
+  to 10000), factor T (integer or fractional — “Fractional T” allows values
+  between whole steps), rotate (shifts or turns the weave), bleed (`+` grows
+  the frame past the edge, `−` pulls it inside; ±5 mm). Strings that would
+  leave a concave shape are clipped to it. N and T are independent: T can
+  exceed N (it simply wraps).
 - **Copy / paste / cut / duplicate** — Ctrl+C, Ctrl+X (cut = copy + delete the
   shape and its layout rows), Ctrl+V, Ctrl+D (copies land 10 mm down-right).
   Arrow keys nudge the selection 1 mm (Shift: 10 mm).
@@ -179,6 +191,17 @@ geometry, the layout is the job ticket, top to bottom.
   run once). The estimated duration per row and total update live.
 - **Reorder** by dragging the grip (works with mouse and touch, auto-scrolls
   the panel). **Remove** with the ×.
+- **Pause rows** — once the layout has two or more job rows, an **Add pause**
+  button appears. It appends a small dashed **Pause** row (drag handle, pause
+  icon, ×) to the list; drag it anywhere between pieces. During Plotting the
+  stream stops at that row: the piece ends with `M5`, GRBL goes idle, the job
+  card shows *“Plotting · paused between pieces — Laser off, press Continue”*
+  with a **Continue** button, and nothing moves or fires until you press it
+  (or **Stop**). The next piece starts with its own `M4 S…` line, so its
+  Power / Speed apply. Pause rows at the very top or bottom, or consecutive
+  ones, do nothing; Pause rows are not counted as entries, cannot be ticked for
+  batch edits, stay put when shapes are deleted, and survive Save/Open and
+  Export SVG (as an empty `data-op="pause"` group).
 - **Multi-select** — tick several rows and the batch bar appears: fill any of
   Power / Speed / Passes and **Apply** sets it on every ticked row at once
   (blank fields are left alone; passes skip pattern rows), or press
@@ -188,6 +211,10 @@ geometry, the layout is the job ticket, top to bottom.
   selected shape itself stays selected for Draw).
 - Rows stay linked to their shape: edit the shape and the job follows; delete
   the shape and its rows go too (undo restores everything).
+- **Remembered settings** — the last Power / Speed / Passes you typed into a
+  row or applied with the batch bar are stored in browser storage
+  (`loom.laserSettings.v1`). After a reload, newly added rows start from those
+  values again.
 
 ## Laser control
 
@@ -196,18 +223,43 @@ their strings, outline rows just the border (or the text contours), fill rows
 just the hatch lines inside text, line rows the line — nothing else from the
 drawing appears.
 
-- **Connect USB** opens the Web Serial port picker (GRBL, 115200 8N1).
-  **Simulator** runs a built-in GRBL-ish controller so the whole flow works
-  without hardware. `$32=1` (laser mode) is enabled automatically on connect.
-- **Origin** — the sheet's bottom-left corner is work zero. Jog the head to
-  where that corner should be on the bed and press **Zero here**. With **Go to
-  point** armed, tapping the sheet sends the head there. The teal crosshair is
-  the live head position.
+- **Connect USB** opens the Web Serial port picker (GRBL, 115200 8N1) —
+  **Chrome or Edge** only; Firefox and Safari have no Web Serial (the app says
+  so and offers the Simulator). **Simulator** runs a built-in GRBL-ish
+  controller so the whole flow works without hardware. `$32=1` (laser mode) is
+  enabled automatically on connect. The app first talks to an already-running
+  controller **without rebooting it**; only when it stays silent does it fall
+  back to Ctrl-X and finally a DTR/RTS pulse.
+- **EEPROM settings** — on connect the app reads `$$` (and `$I` for the
+  firmware version when the board printed no banner) and shows the settings in
+  a collapsible **EEPROM settings · N values** list. **Read EEPROM** re-reads
+  `$$` on demand without rebooting the controller. A controller boot notice
+  `error:7` (EEPROM read failed, using defaults) is shown as a harmless info
+  note and never aborts a command or the job.
+- **Origin (software zero)** — the teal crosshair is the **sheet cursor**.
+  **Zero here** sets the real head's *current* position as sheet (0, 0)
+  without sending anything to the controller: the crosshair jumps to 0, 0 and
+  every later plot / frame / trace is silently shifted so sheet coordinates
+  match the real bed position (the controller's own work zero is untouched).
+  **Set cursor position** lets you tell the app where the real laser is right
+  now: arm it, tap the sheet point under the head — only the crosshair moves
+  there (the head stays put, the panel shows *Sheet cursor x, y mm*). With
+  **Go to point** armed, tapping the sheet sends the head to that sheet point
+  (through the software zero); **Go to origin** drives the head to sheet
+  0, 0. Reconnecting resets the software zero to the controller's 0, 0.
 - **Frame box** traces the job's bounding box with the laser off. **Trace 2 %**
   follows every outline in the layout at 2 % power (confirm first).
 - **Plot** shows a summary (entries, estimated time, size, outside-work-area
   warning) and streams the job: progress, Pause / Resume, Stop (soft reset),
   estimated remaining time, screen wake lock.
+- **Pause rows in the layout** make plotting wait between pieces: the job card
+  switches to *“paused between pieces”* with a **Continue** button and the
+  laser off (see Laser layout above). Without Pause rows the whole job streams
+  continuously.
+- **Notification sounds** — a small Web Audio chime plays when a Pause row
+  kicks in (two descending notes) and when a job finishes (three rising notes).
+  No audio files; the Plot / Frame / Trace / Continue click unlocks the browser
+  audio.
 - Outlines and lines honour their pass count (the loop is repeated); travel
   between strings is ordered nearest-neighbour to save air time. The G-code is
   `G21 G90 M5`, `M4 S<power>` per entry, `G0` moves and `G1` feeds, ending in

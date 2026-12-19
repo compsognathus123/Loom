@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { evalNumeric } from '../src/expr';
-import { dist, segmentInfo, shapePreview, signedArea, type Ring } from '../src/geometry';
+import { circleRing, dist, makePerimeter, segmentInfo, shapePreview, signedArea, type Ring } from '../src/geometry';
 import { COLORS, baseAngle, baseSide, isEqui, itemBBox, itemRing, newDoc, opAllowed, patternSegments, sanitizeDoc } from '../src/doc';
 import {
   FONTS,
@@ -10,11 +10,18 @@ import {
   textLayout,
   textSegments,
 } from '../src/fonts';
-import { generatePattern } from '../src/pattern';
+import {
+  GEAR_INNER,
+  WEAVE_STYLES,
+  defaultTForStyle,
+  generatePattern,
+  normaliseWeaveStyle,
+  weaveStyleInfo,
+} from '../src/pattern';
 import { buildJob, jobBounds, jobOps } from '../src/gcode';
 import { drawingSvg, jobSvg } from '../src/svg';
 import { findSnap, movePois, snapMove } from '../src/snap';
-import type { Doc, Item, Pattern } from '../src/types';
+import type { Doc, Item, Pattern, Vec2 } from '../src/types';
 
 // ------------------------------------------------------------------ expressions
 
@@ -849,7 +856,7 @@ describe('text tool: fonts, outline, hatch fill and g-code', () => {
     expect(c.font).toBe('sans'); // unknown font falls back
     expect(c.fontSize).toBe(2); // clamped to minimum
     expect(c.text).toBe('Text');
-    expect(d.layout.map((e) => `${e.itemId}:${e.op}`)).toEqual(['a:fill', 'a:outline', 'b:outline']);
+    expect(d.layout.map((e) => (e.op === 'pause' ? 'pause' : `${e.itemId}:${e.op}`))).toEqual(['a:fill', 'a:outline', 'b:outline']);
   });
 
   it('g-code: text outline traces contours, fill burns hatch lines; bounds & jobOps agree', () => {
@@ -944,10 +951,13 @@ describe('SVG export', () => {
   };
 
   it('jobSvg writes the layout rows in order with mm units and y-up handling', () => {
-    const svg = jobSvg(makeDoc());
+    const doc = makeDoc();
+    doc.layout.splice(1, 0, { id: 'pz', op: 'pause' }); // a Pause row leaves an empty marker group
+    const svg = jobSvg(doc);
     expect(svg.startsWith('<?xml version="1.0" encoding="UTF-8"?>')).toBe(true);
     expect(svg).toContain('width="410mm" height="400mm" viewBox="0 0 410 400"');
     expect(svg).toContain('<g transform="translate(0 400) scale(1 -1)" fill="none"');
+    expect(svg).toContain('<g data-op="pause" data-pause="1">');
     // six valid rows: fill, outline (text), pattern, outline (polygon), outline (circle), line
     expect(svg.match(/<path /g)).toHaveLength(6);
     const ops = [...svg.matchAll(/<g data-op="([^"]+)" data-item="([^"]*)" data-power="(\d+)" data-speed="(\d+)" data-passes="(\d+)">/g)].map((m) => ({
@@ -1022,5 +1032,180 @@ describe('SVG export', () => {
     expect(svg.indexOf('data-name="Disc"')).toBeLessThan(svg.indexOf('data-name="Ray"'));
     // empty document → no paths
     expect(drawingSvg(newDoc())).not.toContain('<path ');
+  });
+});
+
+// ------------------------------------------------------------------ layout Pause rows
+
+describe('layout Pause rows', () => {
+  it('sanitize keeps Pause rows in order between entries', () => {
+    const d = sanitizeDoc({
+      items: [{ id: 'c', kind: 'circle', points: [{ x: 50, y: 50 }], radius: 20 }],
+      layout: [
+        { id: 'e1', itemId: 'c', op: 'outline', power: 20, speed: 2000, passes: 1 },
+        { id: 'p1', op: 'pause' },
+        { id: 'e2', itemId: 'c', op: 'outline', power: 30, speed: 2000, passes: 1 },
+        { id: 'bad', op: 'pause-ish' },
+      ],
+    })!;
+    expect(d.layout.map((e) => e.op)).toEqual(['outline', 'pause', 'outline']);
+    const pause = d.layout[1];
+    expect(pause.op === 'pause' && Object.keys(pause).sort().join(',') === 'id,op').toBe(true);
+  });
+});
+
+// ------------------------------------------------------------------ weave styles
+
+describe('weave styles', () => {
+  const ring: Ring = circleRing(0, 0, 50);
+  const pat = (over: Partial<Pattern> = {}): Pattern => ({
+    n: 24,
+    t: 4,
+    float: false,
+    phase: 0,
+    margin: 0,
+    style: 'envelope',
+    ...over,
+  });
+  const perim = makePerimeter(ring);
+  const expectClose = (a: Vec2, b: Vec2, tol = 0.25) => {
+    expect(Math.hypot(a.x - b.x, a.y - b.y)).toBeLessThan(tol);
+  };
+
+  it('star: string i joins point i to point i + T along the outline', () => {
+    const res = generatePattern(ring, pat({ style: 'star', n: 12, t: 3 }));
+    expect(res.strings).toBe(12);
+    expect(res.segments).toHaveLength(12);
+    expectClose(res.segments[0][0], perim.at(0));
+    expectClose(res.segments[0][1], perim.at(3 / 12));
+    // all chords are the same length on a circle
+    const len0 = dist(res.segments[0][0], res.segments[0][1]);
+    for (const [a, b] of res.segments) expect(dist(a, b)).toBeCloseTo(len0, 2);
+    // T = N/2 gives diameters through the centre
+    const dia = generatePattern(ring, pat({ style: 'star', n: 12, t: 6 }));
+    for (const [a, b] of dia.segments) {
+      expect(Math.abs(a.x + b.x)).toBeLessThan(0.3);
+      expect(Math.abs(a.y + b.y)).toBeLessThan(0.3);
+    }
+    // phase moves the start along the outline
+    const turned = generatePattern(ring, pat({ style: 'star', n: 12, t: 3, phase: 0.25 }));
+    expectClose(turned.segments[0][0], perim.at(0.25));
+    // differs from the envelope at the same N and T (the envelope skips its degenerate chords)
+    const env = generatePattern(ring, pat({ style: 'envelope', n: 12, t: 3 }));
+    expect(env.strings).toBeLessThan(12);
+    expect(Math.abs(env.length - res.length)).toBeGreaterThan(1);
+  });
+
+  it('rose: strings trace r = cos(T·θ) around the frame centre', () => {
+    const res = generatePattern(ring, pat({ style: 'rose', n: 48, t: 4 }));
+    expect(res.strings).toBe(48);
+    expect(res.segments).toHaveLength(48);
+    // R = 0.48 × min(width, height) = 48 inside this 100 mm circle; first sample θ = 0 → (48, 0)
+    const first = res.segments[0][0];
+    expect(first.x).toBeCloseTo(48, 1);
+    expect(first.y).toBeCloseTo(0, 2);
+    // every sample stays inside the frame
+    for (const [a, b] of res.segments) {
+      expect(Math.hypot(a.x, a.y)).toBeLessThanOrEqual(48.3);
+      expect(Math.hypot(b.x, b.y)).toBeLessThanOrEqual(48.3);
+    }
+    // T = 0 → constant radius: a plain circle polyline of length ≈ 2πR
+    const round = generatePattern(ring, pat({ style: 'rose', n: 120, t: 0 }));
+    expect(round.length).toBeGreaterThan(2 * Math.PI * 48 * 0.99);
+    expect(round.length).toBeLessThan(2 * Math.PI * 48 * 1.01);
+    // phase turns the flower: with phase 0.25 (φ = 90°) sample 12 sits on a petal tip at (0, 48)
+    const turned = generatePattern(ring, pat({ style: 'rose', n: 48, t: 5, phase: 0.25 }));
+    expectClose(turned.segments[12][0], { x: 0, y: 48 }, 0.3);
+    // different petal counts give different weaves
+    const five = generatePattern(ring, pat({ style: 'rose', n: 48, t: 5 }));
+    expect(Math.abs(five.length - res.length)).toBeGreaterThan(1);
+  });
+
+  it('gear: one continuous thread zigzags outer → inner → outer, turning T times', () => {
+    const res = generatePattern(ring, pat({ style: 'gear', n: 24, t: 3 }));
+    expect(res.strings).toBe(48); // two chords per outer step
+    expect(res.segments).toHaveLength(48);
+    const inner = makePerimeter(ring.map((q) => ({ x: q.x * GEAR_INNER, y: q.y * GEAR_INNER })));
+    // chord 0: outer(0) → inner(0); chord 1: inner(0) → outer(1/24); chord 2: outer(1/24) → inner(3/24) …
+    expectClose(res.segments[0][0], perim.at(0));
+    expectClose(res.segments[0][1], inner.at(0));
+    expectClose(res.segments[1][0], inner.at(0));
+    expectClose(res.segments[1][1], perim.at(1 / 24));
+    expectClose(res.segments[2][0], perim.at(1 / 24));
+    expectClose(res.segments[2][1], inner.at(3 / 24)); // T = 3 → inner pen turns three times as fast
+    // every chord shares its ends with its neighbours — one closed, unbroken loop
+    for (let i = 0; i < res.segments.length; i++) {
+      const next = res.segments[(i + 1) % res.segments.length];
+      expectClose(res.segments[i][1], next[0], 0.05);
+    }
+    // every chord runs between the outer edge and the inner rail
+    for (const [a, b] of res.segments) {
+      const ra = Math.hypot(a.x, a.y);
+      const rb = Math.hypot(b.x, b.y);
+      expect(Math.min(ra, rb)).toBeLessThan(50 * GEAR_INNER + 0.6);
+      expect(Math.max(ra, rb)).toBeGreaterThan(49.5);
+    }
+    // T = 0: the inner turn stays at one point — a continuous fan
+    const fan = generatePattern(ring, pat({ style: 'gear', n: 24, t: 0 }));
+    expect(fan.strings).toBe(48);
+    for (let i = 0; i < fan.segments.length; i += 2) {
+      expectClose(fan.segments[i][1], inner.at(0));
+      expectClose(fan.segments[i + 1][0], inner.at(0));
+    }
+    // differs from the envelope with the same N and T
+    const env = generatePattern(ring, pat({ style: 'envelope', n: 24, t: 3 }));
+    expect(Math.abs(env.length - res.length)).toBeGreaterThan(1);
+  });
+
+  it('old files default to envelope; the style survives sanitise and invalidates the cache', () => {
+    const clean = sanitizeDoc({
+      items: [
+        { id: 'a', kind: 'circle', points: [{ x: 50, y: 50 }], radius: 20, pattern: { n: 30, t: 7 } },
+        { id: 'b', kind: 'circle', points: [{ x: 50, y: 50 }], radius: 20, pattern: { n: 30, t: 7, style: 'gear' } },
+        { id: 'c', kind: 'circle', points: [{ x: 50, y: 50 }], radius: 20, pattern: { n: 30, t: 7, style: 'bogus' } },
+      ],
+    })!;
+    expect(clean.items.map((i) => i.pattern?.style)).toEqual(['envelope', 'gear', 'envelope']);
+    // patternSegments cache: same item id, switching style recomputes the geometry
+    const it = clean.items[1];
+    const g1 = patternSegments(it);
+    const lenGear = g1.length;
+    it.pattern!.style = 'envelope';
+    const g2 = patternSegments(it);
+    expect(g2).not.toBe(g1);
+    expect(g2.length).not.toBe(lenGear);
+    // selector options, per-style T labels and presets
+    expect(WEAVE_STYLES.map((s) => s.id)).toEqual(['envelope', 'star', 'rose', 'gear']);
+    expect(weaveStyleInfo('star').tLabel).toBe('Step T');
+    expect(weaveStyleInfo('rose').tLabel).toBe('Petals T');
+    expect(weaveStyleInfo('gear').tLabel).toBe('Twist T');
+    expect(normaliseWeaveStyle('nope')).toBe('envelope');
+    expect(defaultTForStyle('envelope', 90)).toBe(37);
+    expect(defaultTForStyle('star', 90)).toBe(31);
+    expect(defaultTForStyle('rose', 90)).toBe(5);
+    expect(defaultTForStyle('gear', 90)).toBe(7);
+  });
+
+  it('concave shapes clip every weave style to the frame', () => {
+    // L-shaped polygon
+    const l: Ring = [
+      { x: 0, y: 0 },
+      { x: 100, y: 0 },
+      { x: 100, y: 40 },
+      { x: 40, y: 40 },
+      { x: 40, y: 100 },
+      { x: 0, y: 100 },
+    ];
+    for (const style of ['envelope', 'star', 'rose', 'gear'] as const) {
+      const res = generatePattern(l, pat({ style, n: 40, t: 7 }));
+      expect(res.segments.length, style).toBeGreaterThan(5);
+      // every segment midpoint lies inside the L (in the notch x > 40, y > 40)
+      for (const [a, b] of res.segments) {
+        const mx = (a.x + b.x) / 2;
+        const my = (a.y + b.y) / 2;
+        expect(style, `${style} (${mx.toFixed(1)},${my.toFixed(1)})`).toBeTruthy();
+        expect(mx > 41 && my > 41).toBe(false);
+      }
+    }
   });
 });

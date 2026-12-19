@@ -44,8 +44,11 @@ import {
   buildTrace,
   estimateJob,
   jobBounds,
+  jobChunks,
+  jobOps,
   passesFor,
   pctToS,
+  shiftProgram,
 } from '../src/gcode';
 import { UndoHistory } from '../src/history';
 import { Viewport } from '../src/view';
@@ -448,6 +451,106 @@ describe('gcode', () => {
     const powers = job.lines.filter((l) => l.startsWith('M4 S'));
     expect(powers).toEqual(['M4 S300', 'M4 S500', 'M4 S1000', 'M4 S100']);
     expect(job.entrySeconds.size).toBe(4);
+  });
+
+  it('a Pause row marks a break in the program; edges are ignored', () => {
+    const d = setup();
+    const lay = d.layout;
+    // pause after row 2 (between Polygon outline and Line)
+    d.layout = [lay[0], lay[1], { id: 'p1', op: 'pause' }, lay[2], lay[3]];
+    const job = buildJob(d, 1000);
+    // the G-code itself is unchanged (pauses are not machine commands)
+    expect(job.lines).toEqual(buildJob(setup(), 1000).lines);
+    expect(job.pauses).toHaveLength(1);
+    const p = job.pauses[0];
+    expect(p).toBeGreaterThan(3);
+    expect(p).toBeLessThan(job.lines.length - 1);
+    // the next line at the boundary starts the following piece (Line 1 · Line: M4 S1000)
+    expect(job.lines[p]).toBe('M4 S1000');
+    // entrySeconds and totals are unaffected by pause rows
+    expect(job.seconds).toBeCloseTo(buildJob(setup(), 1000).seconds, 6);
+    expect(job.entrySeconds.size).toBe(4);
+    // a pause before the first piece or after the last piece has nothing to separate
+    const edge = setup();
+    edge.layout = [{ id: 'top', op: 'pause' }, ...edge.layout, { id: 'bottom', op: 'pause' }];
+    expect(buildJob(edge, 1000).pauses).toEqual([]);
+    // consecutive pauses collapse into one; a row that emits nothing does not make a boundary
+    const dbl = setup();
+    dbl.layout = [
+      dbl.layout[0],
+      { id: 'a', op: 'pause' },
+      { id: 'b', op: 'pause' },
+      dbl.layout[1],
+      { id: 'skip', itemId: 'p', op: 'pattern', power: 30, speed: 3000, passes: 1 },
+      dbl.layout[2],
+    ];
+    const j2 = buildJob(dbl, 1000);
+    expect(j2.pauses).toHaveLength(1);
+    expect(j2.lines[j2.pauses[0]]).toBe('M4 S500'); // next emitted piece: Polygon outline
+    // frame / trace / empty jobs never pause, and jobOps skips pause rows
+    expect(buildFrame(d)!.pauses).toEqual([]);
+    expect(buildTrace(d)!.pauses).toEqual([]);
+    expect(buildJob(newDoc()).pauses).toEqual([]);
+    expect(jobOps(d).map((o) => o.op)).toEqual(['pattern', 'outline', 'line', 'outline']);
+  });
+
+  it('jobChunks splits only at Pause rows, with the laser off while waiting', () => {
+    const plain = buildJob(setup(), 1000);
+    // no pause rows → one chunk with the whole program
+    const whole = jobChunks(plain);
+    expect(whole).toHaveLength(1);
+    expect(whole[0]).toEqual(plain.lines);
+
+    const d = setup();
+    const lay = d.layout;
+    // pauses after row 1 (pattern) and after row 3 (line) → three chunks
+    d.layout = [lay[0], { id: 'p1', op: 'pause' }, lay[1], lay[2], { id: 'p2', op: 'pause' }, lay[3]];
+    const job = buildJob(d, 1000);
+    expect(job.pauses).toHaveLength(2);
+    const chunks = jobChunks(job);
+    expect(chunks).toHaveLength(3);
+    expect(chunks[0].slice(0, 3)).toEqual(['G21', 'G90', 'M5']);
+    expect(chunks[0].filter((l) => l.startsWith('M4 S'))).toEqual(['M4 S300']);
+    expect(chunks[0][chunks[0].length - 1]).toBe('M5'); // inserted break: laser off while waiting
+    expect(chunks[1][0]).toBe('M4 S500'); // next piece switches its own power on
+    expect(chunks[1].filter((l) => l.startsWith('M4 S'))).toEqual(['M4 S500', 'M4 S1000']);
+    expect(chunks[1][chunks[1].length - 1]).toBe('M5');
+    expect(chunks[2][0]).toBe('M4 S100');
+    expect(chunks[2].filter((l) => l === 'M5')).toHaveLength(1); // only the program's own final M5
+    expect(chunks[2][chunks[2].length - 1]).toBe('M5');
+    // total streamed lines = program + one inserted M5 per pause
+    expect(chunks.reduce((n, c) => n + c.length, 0)).toBe(job.lines.length + 2);
+    // removing the inserted M5s reproduces the original program exactly
+    const rebuilt = chunks.flatMap((c, i) => (i < chunks.length - 1 ? c.slice(0, -1) : c));
+    expect(rebuilt).toEqual(job.lines);
+  });
+
+  it('shiftProgram translates G0/G1 coordinates for a software work offset', () => {
+    const lines = [
+      'G21',
+      'G90',
+      'M5',
+      'M4 S300',
+      'G0 X10 Y20',
+      'G1 X30.5 Y-4.25 F1200',
+      'G0 X100 Y200',
+      'M5',
+    ];
+    expect(shiftProgram(lines, 0, 0)).toEqual(lines);
+    expect(shiftProgram(lines, 0, 0)).not.toBe(lines);
+    expect(shiftProgram(lines, -50, 12.5)).toEqual([
+      'G21',
+      'G90',
+      'M5',
+      'M4 S300',
+      'G0 X-40 Y32.5',
+      'G1 X-19.5 Y8.25 F1200',
+      'G0 X50 Y212.5',
+      'M5',
+    ]);
+    // modal / laser lines are untouched and rounding matches the G-code's 3 decimals
+    expect(shiftProgram(['G1 X0.1 Y0.2 F3000'], -0.1, 0.2)[0]).toBe('G1 X0 Y0.4 F3000');
+    expect(shiftProgram(['M4 S100', 'G21', 'G90'], 5, 5)).toEqual(['M4 S100', 'G21', 'G90']);
   });
 
   it('repeats outlines and lines by their passes, but not patterns', () => {

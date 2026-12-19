@@ -68,6 +68,10 @@ function svgOpen(doc: Doc, title: string): string[] {
 export function jobSvg(doc: Doc): string {
   const out = svgOpen(doc, 'Loom layout job');
   for (const entry of doc.layout) {
+    if (entry.op === 'pause') {
+      out.push('    <g data-op="pause" data-pause="1">', '      <title>Pause — wait for Continue</title>', '    </g>');
+      continue;
+    }
     const item = findItem(doc, entry.itemId);
     if (!item) continue;
     let d = '';

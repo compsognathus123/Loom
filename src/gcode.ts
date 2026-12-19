@@ -16,6 +16,12 @@ export interface Job extends JobTotals {
   lines: string[];
   /** estimated seconds per layout entry id */
   entrySeconds: Map<string, number>;
+  /**
+   * Line indices where a Pause row in the layout asks the streamer to stop:
+   * after streaming lines[0..p) the laser is off and the app waits for
+   * Continue before sending the rest. Always 3 < p < lines.length - 1.
+   */
+  pauses: number[];
 }
 
 /** assumed rapid rate for time estimates (mm/min) */
@@ -94,6 +100,7 @@ function orderedStrings(
 export function buildJob(doc: Doc, maxS = 1000): Job {
   const lines: string[] = ['G21', 'G90', 'M5'];
   const entrySeconds = new Map<string, number>();
+  const pauseAt: number[] = [];
   let path = 0;
   let travel = 0;
   let moves = 0;
@@ -101,6 +108,11 @@ export function buildJob(doc: Doc, maxS = 1000): Job {
   let cur: Vec2 = { x: 0, y: 0 };
 
   for (const entry of doc.layout) {
+    // a Pause row marks the spot in the program where plotting should wait for Continue
+    if (entry.op === 'pause') {
+      pauseAt.push(lines.length);
+      continue;
+    }
     const item = findItem(doc, entry.itemId);
     if (!item) continue;
     const feed = clamp(entry.speed, 10, 30000);
@@ -182,12 +194,49 @@ export function buildJob(doc: Doc, maxS = 1000): Job {
   }
 
   lines.push('M5');
-  return { lines, seconds, path, travel, moves, entrySeconds };
+  // keep only pauses that sit between two emitted parts: not before the first piece (p = 3)
+  // and not after the last piece (p = final M5 index); duplicates collapse.
+  const pauses = [...new Set(pauseAt.filter((p) => p > 3 && p < lines.length - 1))].sort((a, b) => a - b);
+  return { lines, seconds, path, travel, moves, entrySeconds, pauses };
 }
 
 /** Fast estimate of the layout (no strings built). */
 export function estimateJob(doc: Doc, maxS = 1000): Job {
   return buildJob(doc, maxS);
+}
+
+/**
+ * Translate the absolute X/Y words of a program's G0/G1 lines by (dx, dy).
+ * Used to stream sheet coordinates when the software zero differs from the
+ * controller's work zero (see "Zero here" / "Set cursor position").
+ * Realtime, modal (G21/G90/M4/M5) and $ lines are untouched.
+ */
+export function shiftProgram(lines: string[], dx: number, dy: number): string[] {
+  if (dx === 0 && dy === 0) return lines.slice();
+  return lines.map((line) => {
+    if (!line.startsWith('G0 ') && !line.startsWith('G1 ')) return line;
+    return line
+      .replace(/X(-?\d+(?:\.\d+)?)/, (_, v: string) => `X${fnum(Number(v) + dx)}`)
+      .replace(/Y(-?\d+(?:\.\d+)?)/, (_, v: string) => `Y${fnum(Number(v) + dy)}`);
+  });
+}
+
+/**
+ * Split a job into streaming chunks at its Pause rows. Without pauses the
+ * whole program is one chunk. Otherwise every pause ends a chunk with an `M5`
+ * (laser off while waiting); the next chunk starts with the next piece's own
+ * `M4 S…` line, and the last chunk keeps the program's final `M5`.
+ */
+export function jobChunks(job: Job): string[][] {
+  if (!job.pauses.length) return [job.lines.slice()];
+  const chunks: string[][] = [];
+  let start = 0;
+  for (const p of job.pauses) {
+    chunks.push([...job.lines.slice(start, p), 'M5']);
+    start = p;
+  }
+  chunks.push(job.lines.slice(start));
+  return chunks;
 }
 
 /** Union bounding box of every item referenced by the layout, or null. */
@@ -198,6 +247,7 @@ export function jobBounds(doc: Doc): { minX: number; minY: number; maxX: number;
   let maxY = -Infinity;
   let any = false;
   for (const entry of doc.layout) {
+    if (entry.op === 'pause') continue;
     const item = findItem(doc, entry.itemId);
     if (!item) continue;
     any = true;
@@ -262,6 +312,7 @@ export function buildFrame(doc: Doc): Job | null {
     travel,
     moves: corners.length,
     entrySeconds: new Map(),
+    pauses: [],
   };
 }
 
@@ -269,6 +320,7 @@ export function buildFrame(doc: Doc): Job | null {
 export function buildTrace(doc: Doc, maxS = 1000): Job | null {  const seen = new Set<string>();
   const geoms: Array<{ pts: Vec2[]; closed: boolean }> = [];
   for (const entry of doc.layout) {
+    if (entry.op === 'pause') continue;
     if (seen.has(entry.itemId)) continue;
     const item = findItem(doc, entry.itemId);
     if (!item) continue;
@@ -314,6 +366,7 @@ export function buildTrace(doc: Doc, maxS = 1000): Job | null {  const seen = ne
     travel,
     moves: geoms.length,
     entrySeconds: new Map(),
+    pauses: [],
   };
 }
 
@@ -332,6 +385,7 @@ export type JobOp =
 export function jobOps(doc: Doc): JobOp[] {
   const ops: JobOp[] = [];
   for (const entry of doc.layout) {
+    if (entry.op === 'pause') continue;
     const item = findItem(doc, entry.itemId);
     if (!item) continue;
     if (item.kind === 'text') {

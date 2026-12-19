@@ -49,17 +49,17 @@
 
           <div class="palette" id="palette" role="toolbar" aria-label="Drawing tools">
             <button type="button" data-tool="select" title="Select (V)"></button>
-            <button type="button" data-tool="polygon" title="Polygon (P)"></button>
             <button type="button" data-tool="circle" title="Circle (C)" data-tip="Circle"></button>
+            <button type="button" id="btn-shapes" title="Shapes: Triangle, Square, Rectangle" aria-haspopup="true"></button>
+            <button type="button" data-tool="polygon" title="Polygon (P)"></button>
             <button type="button" data-tool="line" title="Line (L)"></button>
             <button type="button" data-tool="text" title="Text (T)"></button>
-            <button type="button" id="btn-shapes" title="Shapes: Square, Rectangle, Triangle" aria-haspopup="true"></button>
             <span class="psep"></span>
             <button type="button" id="btn-snap" title="Catch points — snapping on/off"></button>
             <div class="toolfly" id="toolfly" hidden>
+              <button type="button" data-tool="triangle" title="Equilateral triangle — two base corners"></button>
               <button type="button" data-tool="square" title="Square — two corners, equal sides"></button>
               <button type="button" data-tool="rect" title="Rectangle — two opposite corners"></button>
-              <button type="button" data-tool="triangle" title="Equilateral triangle — two base corners"></button>
             </div>
           </div>
 

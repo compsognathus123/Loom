@@ -80,7 +80,9 @@ const state = () =>
         n: i.points.length,
         radius: i.radius,
         rotation: i.rotation,
-        pattern: i.pattern ? { n: i.pattern.n, t: i.pattern.t, margin: i.pattern.margin, phase: i.pattern.phase } : null,
+        pattern: i.pattern
+          ? { n: i.pattern.n, t: i.pattern.t, margin: i.pattern.margin, phase: i.pattern.phase, style: i.pattern.style ?? 'envelope', float: !!i.pattern.float }
+          : null,
         text: i.text,
         font: i.font,
         fontSize: i.fontSize,
@@ -443,6 +445,45 @@ const stages = {
       const el = document.activeElement;
       if (el && el.blur) el.blur();
     });
+
+    // ---------- weave styles: Envelope, Star, Rose, Gear
+    const styleSeg = page.locator('.seg.weavestyle button');
+    const styleLabels = await styleSeg.allTextContents();
+    check('weave style selector offers Envelope, Star, Rose and Gear', styleLabels.join(',') === 'Envelope,Star,Rose,Gear', styleLabels.join(','));
+    await styleSeg.filter({ hasText: 'Star' }).click();
+    await page.waitForTimeout(260);
+    s = await state();
+    cp = s.items.find((i) => i.kind === 'circle')?.pattern;
+    check('Star style is stored and gets its Step T preset (41 for 120 strings)', cp?.style === 'star' && cp?.t === 41, JSON.stringify({ style: cp?.style, t: cp?.t }));
+    check(
+      'T field is relabelled for the style (Step T) with its hint',
+      (await page.locator('.field', { hasText: 'Step T' }).count()) === 1 && /jumps T points/.test(await page.locator('#panel').innerText()),
+    );
+    await shot('09g-weave-star');
+    await styleSeg.filter({ hasText: 'Rose' }).click();
+    await page.waitForTimeout(260);
+    s = await state();
+    cp = s.items.find((i) => i.kind === 'circle')?.pattern;
+    check('Rose style is stored with Petals T = 5', cp?.style === 'rose' && cp?.t === 5, JSON.stringify({ style: cp?.style, t: cp?.t }));
+    check('T field is relabelled Petals T', (await page.locator('.field', { hasText: 'Petals T' }).count()) === 1);
+    await shot('09h-weave-rose');
+    await styleSeg.filter({ hasText: 'Gear' }).click();
+    await page.waitForTimeout(260);
+    s = await state();
+    cp = s.items.find((i) => i.kind === 'circle')?.pattern;
+    check('Gear style is stored with Twist T = 7', cp?.style === 'gear' && cp?.t === 7, JSON.stringify({ style: cp?.style, t: cp?.t }));
+    check('T field is relabelled Twist T', (await page.locator('.field', { hasText: 'Twist T' }).count()) === 1);
+    await shot('09i-weave-gear');
+    // back to the classic Envelope (T returns to 37) so the rest of the flow keeps its preset
+    await styleSeg.filter({ hasText: 'Envelope' }).click();
+    await page.waitForTimeout(260);
+    s = await state();
+    cp = s.items.find((i) => i.kind === 'circle')?.pattern;
+    check('switching back to Envelope restores Factor T = 37', cp?.style === 'envelope' && cp?.t === 37, JSON.stringify({ style: cp?.style, t: cp?.t }));
+    await page.evaluate(() => {
+      const el = document.activeElement;
+      if (el && el.blur) el.blur();
+    });
     await shot('09-draw-final');
 
     // Ctrl+X cuts the selected circle (pattern included); Ctrl+V pastes it; undo restores the original
@@ -641,6 +682,7 @@ const stages = {
     await page.waitForTimeout(200);
     check('layout panel has no Continue to Laser button', (await page.getByRole('button', { name: 'Continue to Laser' }).count()) === 0);
     await shot('10-layout-empty');
+    check('Add pause is not offered while the layout is empty', (await page.getByRole('button', { name: 'Add pause' }).count()) === 0);
     await page.getByRole('button', { name: 'Add from drawing' }).click();
     await page.waitForTimeout(150);
     await shot('11-add-dialog');
@@ -656,6 +698,7 @@ const stages = {
     await page.waitForTimeout(250);
     let s = await state();
     check('four entries added to the layout', s.layout.length === 4, s.layout.map((e) => e.op).join(','));
+    check('Add pause appears once there are 2+ job rows', (await page.getByRole('button', { name: 'Add pause' }).count()) === 1);
     check('the circle appears twice (pattern + outline)', s.layout.filter((e) => e.itemId === s.layout[2].itemId).length === 2);
     check('pattern row sits before its outline', s.layout[2].op === 'pattern' && s.layout[3].op === 'outline');
     await shot('12-layout-list');
@@ -696,6 +739,8 @@ const stages = {
     const grips = page.locator('.entry .grip');
     const last = grips.nth(s.layout.length - 1);
     const first = page.locator('.entry').nth(0);
+    await last.scrollIntoViewIfNeeded();
+    await page.waitForTimeout(150);
     const lb = await last.boundingBox();
     const fb = await first.boundingBox();
     await dragScreen({ x: lb.x + lb.width / 2, y: lb.y + lb.height / 2 }, { x: fb.x + fb.width / 2, y: fb.y + 6 }, 14);
@@ -874,6 +919,31 @@ const stages = {
     await shot('17-laser-connected');
     let s = await state();
     check('simulator connects', s.connected);
+    // EEPROM settings: loaded on connect, readable again on demand
+    const eepromSummary = page.locator('.eeprom summary');
+    check(
+      'EEPROM settings are shown automatically after connecting',
+      (await eepromSummary.count()) === 1 && /EEPROM settings · \d+ values/.test(await eepromSummary.innerText()),
+      (await eepromSummary.count()) ? await eepromSummary.innerText() : 'no summary',
+    );
+    await page.getByRole('button', { name: 'Read EEPROM', exact: true }).click();
+    await page.waitForTimeout(300);
+    check(
+      'Read EEPROM reads $$ again and reports how many settings came back',
+      /Read 9 settings from controller EEPROM/.test(await page.locator('#toasts').innerText()),
+      (await page.locator('#toasts').innerText()).replace(/\n/g, ' | ').slice(0, 120),
+    );
+    await page.locator('.eeprom summary').click();
+    await page.waitForTimeout(150);
+    const eepromText = await page.locator('.eeprom-list').innerText();
+    check(
+      'EEPROM list shows the controller $ settings',
+      /\$32=1/.test(eepromText) && /\$110=3000/.test(eepromText) && /\$0=10/.test(eepromText),
+      eepromText.replace(/\n/g, ' ').slice(0, 100),
+    );
+    await shot('17b-eeprom-settings');
+    await page.locator('.eeprom summary').click();
+    await page.waitForTimeout(100);
     // jog X+ by 1mm through the UI (10mm step -> click 10, then... keep simple)
     await page.locator('.seg button', { hasText: '10 mm' }).click();
     await page.locator('.jogpad .right').click();
@@ -891,18 +961,100 @@ const stages = {
     await page.locator('.switch', { hasText: 'Go to point' }).click();
     await page.waitForTimeout(150);
     check('plot is enabled once connected', !(await plotBtn.isDisabled()));
+
+    // ---------- Pause row: Add pause appears with 2+ job rows and can be dragged between pieces
+    await page.locator('#tabs button[data-section="layout"]').click();
+    await page.waitForTimeout(250);
+    const addPauseBtn = page.getByRole('button', { name: 'Add pause' });
+    check('layout offers Add pause with 3 job rows', (await addPauseBtn.count()) === 1);
+    await addPauseBtn.click();
+    await page.waitForTimeout(240);
+    s = await state();
+    check(
+      'Add pause appends a draggable Pause row to the layout list',
+      s.layout.length === 4 &&
+        s.layout[3].op === 'pause' &&
+        (await page.locator('.entry.pause-entry').count()) === 1 &&
+        (await page.locator('.entry.pause-entry .pause-name').innerText()).includes('Pause'),
+      s.layout.map((e) => e.op).join(','),
+    );
+    // drag the pause row up between row 1 (Polygon outline) and row 2 (Circle pattern)
+    const pauseGrip = page.locator('.entry.pause-entry .grip');
+    const targetRow = page.locator('.entry').nth(1);
+    await pauseGrip.scrollIntoViewIfNeeded();
+    await page.waitForTimeout(150);
+    const pb = await pauseGrip.boundingBox();
+    const tb = await targetRow.boundingBox();
+    await dragScreen({ x: pb.x + pb.width / 2, y: pb.y + pb.height / 2 }, { x: tb.x + tb.width / 2, y: tb.y + 6 }, 14);
+    await page.waitForTimeout(280);
+    s = await state();
+    check(
+      'dragging the Pause row places it between pieces',
+      s.layout.map((e) => e.op).join(',') === 'outline,pause,pattern,outline' &&
+        (await page.locator('.entry').nth(1).getAttribute('class')).includes('pause-entry'),
+      s.layout.map((e) => e.op).join(','),
+    );
+    await shot('17b-layout-with-pause');
+    await page.locator('#tabs button[data-section="laser"]').click();
+    await page.waitForTimeout(300);
+    check('Plot is still enabled after arranging the pause', !(await plotBtn.isDisabled()));
+    // spy on Web Audio oscillators to confirm the pause & done chimes fire
+    await page.evaluate(() => {
+      window.__osc = 0;
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC && !AC.prototype.__spied) {
+        const orig = AC.prototype.createOscillator;
+        AC.prototype.createOscillator = function () {
+          window.__osc++;
+          return orig.call(this);
+        };
+        AC.prototype.__spied = true;
+      }
+    });
     await plotBtn.click();
     await page.waitForTimeout(200);
-    check('plot asks for confirmation', await page.locator('.modal').isVisible());
+    check(
+      'plot asks for confirmation (no global pause switch any more)',
+      (await page.locator('.modal').isVisible()) && (await page.locator('.modal .switch', { hasText: 'Pause between pieces' }).count()) === 0,
+    );
     await shot('18-plot-confirm');
     await page.locator('.modal .dialog-actions .btn.primary').click();
-    await page.waitForFunction(() => window.app.job.phase === 'running' || window.app.job.phase === 'done', null, { timeout: 4000 });
+    await page.waitForFunction(() => ['running', 'waiting', 'done'].includes(window.app.job.phase), null, { timeout: 4000 });
     await page.waitForTimeout(120);
     await shot('19-plotting');
+    // the Pause row after piece 1 stops the stream: laser off until Continue
+    await page.waitForFunction(() => window.app.job.phase === 'waiting', null, { timeout: 20000 });
+    await page.waitForTimeout(160);
+    const js = await page.evaluate(() => ({
+      phase: window.app.job.phase,
+      title: document.getElementById('job-title').textContent,
+      meta: document.getElementById('job-meta').textContent,
+      btn: document.getElementById('job-pause').textContent,
+    }));
+    check(
+      'plotting stops at the Pause row: paused between pieces with the laser off',
+      js.phase === 'waiting' && /paused between pieces/.test(js.title) && /Laser off/.test(js.meta) && /press Continue/.test(js.meta),
+      JSON.stringify(js),
+    );
+    check('the job card button reads Continue while waiting', js.btn === 'Continue', js.btn);
+    check('Plot stays disabled while waiting at a pause', await plotBtn.isDisabled());
+    check(
+      'a notification chime plays when the pause between pieces kicks in',
+      (await page.evaluate(() => window.__osc)) >= 2,
+      String(await page.evaluate(() => window.__osc)),
+    );
+    await shot('18c-plot-waiting-between-pieces');
+    await page.locator('#job-pause').click();
+    // no further Pause rows → the rest plots straight through to the end
     await page.waitForFunction(() => window.app.job.phase === 'done' || window.app.job.phase === 'error' || window.app.job.phase === 'idle', null, { timeout: 60000 });
     s = await state();
-    const info = await page.evaluate(() => ({ job: { ...window.app.job }, lines: window.app.doc.layout.length }));
-    check('simulated plot finishes without error', info.job.phase === 'done', `phase=${info.job.phase} moves=${info.job.total}`);
+    const info = await page.evaluate(() => ({ job: { ...window.app.job }, ops: window.app.doc.layout.map((e) => e.op), osc: window.__osc }));
+    check(
+      'Continue finishes the remaining pieces without another pause',
+      info.job.phase === 'done' && info.ops.join(',') === 'outline,pause,pattern,outline',
+      `phase=${info.job.phase} moves=${info.job.total} ops=${info.ops.join(',')}`,
+    );
+    check('a notification chime plays when plotting finishes', info.osc >= 6, `osc=${info.osc}`);
     await shot('20-plot-done');
     // frame box + trace dialogs
     await page.waitForTimeout(3800);
@@ -915,6 +1067,94 @@ const stages = {
     await page.waitForTimeout(1800);
     s = await state();
     check('trace finishes', s.job === 'done' || s.job === 'idle', s.job);
+
+    // ---------- Zero here & Set cursor position: software cursor only, the controller is not changed
+    const probe = () =>
+      page.evaluate(() => ({
+        pos: { ...window.app.grbl.position },
+        cur: window.app.sheetCursor(),
+        mode: window.app.cursorMode,
+      }));
+    let p0 = await probe();
+    await page.getByRole('button', { name: 'Zero here', exact: true }).click();
+    await page.waitForTimeout(350);
+    let p1 = await probe();
+    check(
+      'Zero here moves only the software cursor to sheet 0,0 — the real head position is untouched',
+      Math.abs(p1.cur.x) < 0.2 &&
+        Math.abs(p1.cur.y) < 0.2 &&
+        Math.abs(p1.pos.x - p0.pos.x) < 0.001 &&
+        Math.abs(p1.pos.y - p0.pos.y) < 0.001,
+      JSON.stringify({ before: p0, after: p1 }),
+    );
+    check(
+      'the panel readout shows the cursor at sheet 0,0',
+      /Sheet cursor: 0\.0, 0\.0 mm/.test(await page.locator('[data-cursor-pos]').innerText()),
+      await page.locator('[data-cursor-pos]').innerText(),
+    );
+    await shot('29-zero-here-software');
+    await page.getByRole('button', { name: 'Set cursor position', exact: true }).click();
+    await page.waitForTimeout(220);
+    check('Set cursor position arms the cursor mode', (await probe()).mode === true);
+    check(
+      'armed button reads "Tap sheet to position cursor"',
+      (await page.getByRole('button', { name: 'Tap sheet to position cursor', exact: true }).count()) === 1,
+    );
+    const setBox = await page.getByRole('button', { name: 'Tap sheet to position cursor', exact: true }).boundingBox();
+    const zeroBox = await page.getByRole('button', { name: 'Zero here', exact: true }).boundingBox();
+    check(
+      'Set cursor position sits above Zero here / Go to origin with a gap',
+      !!setBox && !!zeroBox && zeroBox.y - (setBox.y + setBox.height) >= 8,
+      JSON.stringify({ setBottom: setBox ? setBox.y + setBox.height : null, zeroTop: zeroBox?.y }),
+    );
+    await shot('29b-set-cursor-armed');
+    p0 = await probe();
+    await tapWorld(120, 90);
+    await page.waitForTimeout(400);
+    p1 = await probe();
+    check(
+      'tapping the sheet in cursor mode moves only the software cursor to the tapped point',
+      Math.abs(p1.cur.x - 120) < 0.25 &&
+        Math.abs(p1.cur.y - 90) < 0.25 &&
+        Math.abs(p1.pos.x - p0.pos.x) < 0.001 &&
+        Math.abs(p1.pos.y - p0.pos.y) < 0.001 &&
+        p1.mode === false,
+      JSON.stringify({ before: p0, after: p1 }),
+    );
+    check(
+      'toast confirms the new cursor position',
+      /New cursor position at 120\.0, 90\.0 mm/.test(await page.locator('#toasts').innerText()),
+      (await page.locator('#toasts').innerText()).replace(/\n/g, ' | ').slice(0, 120),
+    );
+    check(
+      'the panel readout follows the cursor to the tapped sheet point',
+      /Sheet cursor: 120\.0, 90\.0 mm/.test(await page.locator('[data-cursor-pos]').innerText()),
+      await page.locator('[data-cursor-pos]').innerText(),
+    );
+    await shot('29c-cursor-set');
+    // Go to origin now moves the real head to software 0,0 (the offset origin)
+    await page.getByRole('button', { name: 'Go to origin', exact: true }).click();
+    await page.waitForTimeout(500);
+    p1 = await probe();
+    check(
+      'Go to origin sends the real head to software sheet 0,0 (cursor lands on 0,0)',
+      Math.abs(p1.cur.x) < 0.25 && Math.abs(p1.cur.y) < 0.25,
+      JSON.stringify(p1),
+    );
+    // Go to point respects the software zero: tap sheet (60,60) → cursor lands at (60,60)
+    await page.locator('.switch', { hasText: 'Go to point' }).click();
+    await page.waitForTimeout(150);
+    await tapWorld(60, 60);
+    await page.waitForTimeout(500);
+    p1 = await probe();
+    check(
+      'Go to point moves the head to the tapped sheet point through the software zero',
+      Math.abs(p1.cur.x - 60) < 0.3 && Math.abs(p1.cur.y - 60) < 0.3,
+      JSON.stringify(p1),
+    );
+    await page.locator('.switch', { hasText: 'Go to point' }).click();
+    await page.waitForTimeout(150);
+    await shot('29d-cursor-go-to-point');
   },
 
   async project() {
@@ -1235,6 +1475,54 @@ const stages = {
     );
     await page.keyboard.press('Escape');
     await page.waitForTimeout(100);
+  },
+
+  async settings() {
+    await fresh();
+    await page.getByRole('button', { name: 'Load an example' }).click();
+    await page.waitForTimeout(350);
+    await page.locator('#tabs button[data-section="layout"]').click();
+    await page.waitForTimeout(250);
+    // edit one row's Power / Speed / Passes → remembered as the latest preferred settings
+    const row = page.locator('.entry').nth(2); // Circle 1 · Outline
+    const inputs = row.locator('.mini input');
+    await inputs.nth(0).fill('61');
+    await inputs.nth(0).press('Enter');
+    await page.waitForTimeout(140);
+    await inputs.nth(1).fill('2222');
+    await inputs.nth(1).press('Enter');
+    await page.waitForTimeout(140);
+    await inputs.nth(2).fill('3');
+    await inputs.nth(2).press('Enter');
+    await page.waitForTimeout(500);
+    const stored = await page.evaluate(() => localStorage.getItem('loom.laserSettings.v1'));
+    check(
+      'latest Power / Speed / Passes are saved to browser storage',
+      stored === JSON.stringify({ power: 61, speed: 2222, passes: 3 }),
+      String(stored),
+    );
+    // reload: the sheet and the remembered settings both come back
+    await page.reload({ waitUntil: 'load' });
+    await page.waitForFunction(() => !!window.app);
+    await page.waitForTimeout(400);
+    await page.locator('#tabs button[data-section="layout"]').click();
+    await page.waitForTimeout(250);
+    await page.getByRole('button', { name: 'Add from drawing' }).click();
+    await page.waitForTimeout(180);
+    await page
+      .locator('.modal .addrow', { hasText: 'Circle 1' })
+      .getByRole('button', { name: 'Outline', exact: true })
+      .click();
+    await page.locator('.modal .dialog-actions .btn', { hasText: 'Done' }).click();
+    await page.waitForTimeout(280);
+    const s = await state();
+    const added = s.layout[s.layout.length - 1];
+    check(
+      'a newly added row uses the remembered settings after a reload',
+      s.layout.length === 5 && added.op === 'outline' && added.power === 61 && added.speed === 2222 && added.passes === 3,
+      JSON.stringify(added),
+    );
+    await shot('30-remembered-settings');
   },
 
   async mobile() {

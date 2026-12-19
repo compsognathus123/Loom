@@ -45,6 +45,8 @@ import {
   scaleItem,
 } from './doc';
 import { drawingSvg, jobSvg } from './svg';
+import { defaultTForStyle, normaliseWeaveStyle } from './pattern';
+import { playDoneChime, playPauseChime, unlockAudio } from './sound';
 import { UndoHistory } from './history';
 import { evalNumeric } from './expr';
 import {
@@ -65,13 +67,15 @@ import {
   buildTrace,
   estimateJob,
   jobBounds,
+  jobChunks,
   jobOps,
+  shiftProgram,
   type Job,
 } from './gcode';
 import { CancelledError, GrblController, type MachineStatus } from './machine/grbl';
 import { SimulatorTransport } from './machine/simulator';
 import { WebSerialTransport, webSerialAvailable, type Transport } from './machine/transport';
-import type { Doc, Entry, Item, Op, Section, TextAlign, TextStyle, Tool, Vec2 } from './types';
+import type { Doc, Entry, Item, Op, PauseItem, Section, TextAlign, TextStyle, Tool, Vec2, WeaveStyle } from './types';
 import { addDialogBody, renderPanel } from './ui/panels';
 import {
   button,
@@ -103,6 +107,7 @@ export type GeoField =
 export type PatternField = 'n' | 't' | 'rotate' | 'margin';
 
 const STORAGE_KEY = 'loom.doc.v1';
+const SETTINGS_KEY = 'loom.laserSettings.v1';
 const PAPER = '#fffdf9';
 const DESK = '#efe8db';
 const ACCENT = '#cf5a1e';
@@ -185,7 +190,7 @@ interface GhostSpec {
 }
 
 interface JobState {
-  phase: 'idle' | 'running' | 'paused' | 'done' | 'error';
+  phase: 'idle' | 'running' | 'paused' | 'waiting' | 'done' | 'error';
   title: string;
   done: number;
   total: number;
@@ -228,6 +233,14 @@ export class App {
   clipboard: Item | null = null;
   readonly layoutSelection = new Set<string>();
   goMode = false;
+  /** "Set cursor position" armed: the next sheet tap only moves the software cursor. */
+  cursorMode = false;
+  /**
+   * Software zero: sheet position = controller position + originOffset.
+   * "Zero here" sets originOffset so the real head's current position is sheet 0, 0
+   * without changing the controller's own work zero.
+   */
+  private originOffset: Vec2 = { x: 0, y: 0 };
   jogStep = 1;
 
   private canvas!: HTMLCanvasElement;
@@ -282,6 +295,7 @@ export class App {
 
   private lastSettings = { power: 30, speed: 3000, passes: 1 };
   private job: JobState = { phase: 'idle', title: '', done: 0, total: 0, started: 0 };
+  private pieceWaiter: { resolve: () => void; reject: (e: Error) => void } | null = null;
   private jobRaf = 0;
   private hideTimer = 0;
   private saveTimer = 0;
@@ -293,6 +307,33 @@ export class App {
 
   constructor() {
     this.hist = new UndoHistory<Doc>(this.loadDoc(), cloneDoc, docsEqual);
+    this.lastSettings = this.loadLaserSettings();
+  }
+
+  /** Last Power / Speed / Passes the user typed (remembered across sessions for new rows). */
+  private loadLaserSettings(): { power: number; speed: number; passes: number } {
+    const def = { power: 30, speed: 3000, passes: 1 };
+    try {
+      const raw = JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? 'null') as Record<string, unknown> | null;
+      if (!raw || typeof raw !== 'object') return def;
+      const num = (v: unknown, fallback: number): number =>
+        typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+      return {
+        power: clamp(Math.round(num(raw.power, def.power)), 0, 100),
+        speed: clamp(Math.round(num(raw.speed, def.speed)), 10, 30000),
+        passes: clamp(Math.round(num(raw.passes, def.passes)), 1, 50),
+      };
+    } catch {
+      return def;
+    }
+  }
+
+  private saveLaserSettings(): void {
+    try {
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(this.lastSettings));
+    } catch {
+      /* storage may be blocked */
+    }
   }
 
   /** The current document (history present). Always access through this getter. */
@@ -510,16 +551,20 @@ export class App {
   }
 
   isBusy(): boolean {
-    return this.job.phase === 'running' || this.job.phase === 'paused';
+    return this.job.phase === 'running' || this.job.phase === 'paused' || this.job.phase === 'waiting';
   }
 
   panning(): boolean {
     return !!this.gesture && this.gesture.type === 'pan' && this.dragMoved;
   }
 
+  /** Number of real job rows in the layout (Pause rows are not counted). */
+  layoutEntryCount(): number {
+    return this.doc.layout.filter((e) => e.op !== 'pause').length;
+  }
+
   jobInfo(): JobInfo {
-    const layout = this.doc.layout;
-    const entries = layout.length;
+    const entries = this.layoutEntryCount();
     const job = entries ? estimateJob(this.doc, 1000) : null;
     const b = jobBounds(this.doc);
     const s = this.doc.sheet;
@@ -751,13 +796,15 @@ export class App {
       return 'Drag to move · use the handles to reshape · drag empty space to pan';
     }
     if (this.section === 'layout') {
-      return this.doc.layout.length
+      return this.layoutEntryCount()
         ? 'Drag the grip to reorder · tick rows to set them together'
         : 'Add shapes and patterns to compose the job';
     }
-    return this.goMode
-      ? 'Tap the sheet to send the laser head there'
-      : 'Jog · zero the head on the sheet corner · plot';
+    return this.cursorMode
+      ? 'Tap the sheet where the real laser head is right now'
+      : this.goMode
+        ? 'Tap the sheet to send the laser head there'
+        : 'Jog · Zero here sets sheet 0, 0 · plot';
   }
 
   setSection(s: Section): void {
@@ -770,6 +817,7 @@ export class App {
     this.section = s;
     this.vertexSel = null;
     this.goMode = false;
+    this.cursorMode = false;
     this.closeToolFly();
     // ticked layout rows belong to Layout only; the selected shape itself persists
     this.layoutSelection.clear();
@@ -902,7 +950,7 @@ export class App {
 
   /** "Export SVG…" chooser: the layout job (what the laser draws) or the whole drawing. */
   openSvgMenu(): void {
-    const hasLayout = this.doc.layout.length > 0;
+    const hasLayout = this.layoutEntryCount() > 0;
     const jobRow = this.addMenuRow(
       'download',
       'Layout job',
@@ -919,7 +967,7 @@ export class App {
   }
 
   exportSvg(mode: 'job' | 'drawing'): void {
-    if (mode === 'job' && !this.doc.layout.length) {
+    if (mode === 'job' && this.layoutEntryCount() === 0) {
       toast('Nothing in the layout to export yet', 'info');
       return;
     }
@@ -1048,8 +1096,10 @@ export class App {
     if (this.editor) this.cancelEditor();
     this.hist.commit((dr) => {
       dr.items = dr.items.filter((i) => i.id !== item.id);
-      const removed = new Set(dr.layout.filter((e) => e.itemId === item.id).map((e) => e.id));
-      dr.layout = dr.layout.filter((e) => e.itemId !== item.id);
+      const removed = new Set(
+        dr.layout.filter((e): e is Entry => e.op !== 'pause' && e.itemId === item.id).map((e) => e.id),
+      );
+      dr.layout = dr.layout.filter((e) => e.op === 'pause' || e.itemId !== item.id);
       for (const id of removed) this.layoutSelection.delete(id);
     });
     this.selectedId = null;
@@ -1205,8 +1255,10 @@ export class App {
       if (on) it.pattern = defaultPattern();
       else {
         it.pattern = null;
-        const removed = dr.layout.filter((e) => e.itemId === it.id && e.op === 'pattern').map((e) => e.id);
-        dr.layout = dr.layout.filter((e) => !(e.itemId === it.id && e.op === 'pattern'));
+        const removed = dr.layout
+          .filter((e): e is Entry => e.op === 'pattern' && e.itemId === it.id)
+          .map((e) => e.id);
+        dr.layout = dr.layout.filter((e) => e.op === 'pause' || !(e.op === 'pattern' && e.itemId === it.id));
         for (const id of removed) this.layoutSelection.delete(id);
       }
     });
@@ -1262,6 +1314,25 @@ export class App {
       if (!on) pp.t = clamp(Math.round(pp.t), 0, 999);
     });
     this.afterCommit(true);
+  }
+
+  /** Switch the weave formula; T gets a preset that shows the chosen style off. */
+  setPatternStyle(style: WeaveStyle): void {
+    const item = this.selectedItem();
+    const p = item?.pattern;
+    if (!item || !p) return;
+    const next = normaliseWeaveStyle(style);
+    if (normaliseWeaveStyle(p.style) === next) return;
+    if (this.editor) this.applyEditor();
+    this.hist.commit((dr) => {
+      const it = dr.items.find((i) => i.id === item.id);
+      const pp = it?.pattern;
+      if (!pp) return;
+      pp.style = next;
+      const t = defaultTForStyle(next, pp.n);
+      pp.t = pp.float ? t : Math.round(t);
+    });
+    this.afterCommit(false);
   }
 
   // ================================================================ draft tools
@@ -2047,16 +2118,24 @@ export class App {
       if (id !== this.selectedId) this.pickLayoutItem(id);
       return;
     }
-    // laser section: the sheet only shows the job; a tap only matters with "Go to point" armed
-    if (this.goMode) {
-      if (!this.grbl?.isConnected) {
-        toast('Connect the laser first', 'err');
+    // laser section: the sheet only shows the job; a tap sets the software cursor or moves the head
+    if (this.section === 'laser') {
+      const sh = this.doc.sheet;
+      const sheet = { x: clamp(world.x, 0, sh.w), y: clamp(world.y, 0, sh.h) };
+      if (this.cursorMode) {
+        void this.placeCursorAt(sheet);
         return;
       }
-      const sh = this.doc.sheet;
-      const x = clamp(world.x, 0, sh.w);
-      const y = clamp(world.y, 0, sh.h);
-      void this.grbl.goTo(x, y).catch((err: Error) => toast(err.message, 'err'));
+      if (this.goMode) {
+        if (!this.grbl?.isConnected) {
+          toast('Connect the laser first', 'err');
+          return;
+        }
+        const o = this.originInController();
+        void this.grbl
+          .goTo(sheet.x + o.x, sheet.y + o.y)
+          .catch((err: Error) => toast(err.message, 'err'));
+      }
     }
   }
 
@@ -2156,6 +2235,10 @@ export class App {
       this.cancelDraft();
     } else if (this.vertexSel) {
       this.vertexSel = null;
+      this.draw();
+    } else if (this.cursorMode) {
+      this.cursorMode = false;
+      this.updatePanel(false);
       this.draw();
     } else if (this.goMode) {
       this.goMode = false;
@@ -2280,6 +2363,20 @@ export class App {
     toast(`${item.name} · ${allowed.map((op) => OP_LABEL[op]).join(' + ')} added`, 'ok');
   }
 
+  /** Insert a Pause row at the end of the layout list — drag it between pieces. Needs 2+ job rows. */
+  addPauseToLayout(): void {
+    if (this.layoutEntryCount() < 2) return;
+    const pause: PauseItem = { id: newId(), op: 'pause' };
+    this.hist.commit((dr) => {
+      dr.layout.push(pause);
+    });
+    this.save();
+    this.updateHistButtons();
+    this.updatePanel(false);
+    this.draw();
+    toast('Pause added — drag it between the pieces where the laser should wait', 'ok');
+  }
+
   /** Delete every ticked layout row in one undo step. */
   removeSelectedEntries(): void {
     const ids = new Set(this.layoutSelection);
@@ -2287,7 +2384,7 @@ export class App {
     let n = 0;
     this.hist.commit((dr) => {
       dr.layout = dr.layout.filter((e) => {
-        if (!ids.has(e.id)) return true;
+        if (e.op === 'pause' || !ids.has(e.id)) return true;
         n++;
         return false;
       });
@@ -2317,7 +2414,7 @@ export class App {
   }
 
   selectAllEntries(): void {
-    for (const e of this.doc.layout) this.layoutSelection.add(e.id);
+    for (const e of this.doc.layout) if (e.op !== 'pause') this.layoutSelection.add(e.id);
   }
 
   clearEntrySelection(): void {
@@ -2325,7 +2422,7 @@ export class App {
   }
 
   editEntry(entryId: string, field: 'power' | 'speed' | 'passes', raw: number): number {
-    const e = this.doc.layout.find((x) => x.id === entryId);
+    const e = this.doc.layout.find((x): x is Entry => x.id === entryId && x.op !== 'pause');
     if (!e || !Number.isFinite(raw)) return raw;
     this.hist.begin();
     let out = raw;
@@ -2344,6 +2441,7 @@ export class App {
       e.passes = out;
       this.lastSettings.passes = out;
     }
+    this.saveLaserSettings();
     this.refreshLive();
     return out;
   }
@@ -2354,7 +2452,7 @@ export class App {
     let n = 0;
     this.hist.commit((dr) => {
       for (const e of dr.layout) {
-        if (!ids.has(e.id)) continue;
+        if (e.op === 'pause' || !ids.has(e.id)) continue;
         n++;
         if (power !== null) e.power = clamp(Math.round(power), 0, 100);
         if (speed !== null) e.speed = clamp(Math.round(speed), 10, 30000);
@@ -2364,6 +2462,7 @@ export class App {
     if (power !== null) this.lastSettings.power = clamp(Math.round(power), 0, 100);
     if (speed !== null) this.lastSettings.speed = clamp(Math.round(speed), 10, 30000);
     if (passes !== null) this.lastSettings.passes = clamp(Math.round(passes), 1, 50);
+    this.saveLaserSettings();
     this.save();
     this.updateHistButtons();
     this.refreshLive();
@@ -2437,11 +2536,19 @@ export class App {
 
   private async attachMachine(transport: Transport): Promise<void> {
     this.connecting = true;
+    this.originOffset = { x: 0, y: 0 };
+    this.goMode = false;
+    this.cursorMode = false;
     const g = new GrblController(transport);
     g.onStatus = (st) => this.onMachineStatus(st);
     g.onError = (msg) => toast(msg, 'err');
+    let eepromNoted = false;
     g.onLine = (line) => {
       if (line.startsWith('laser mode')) toast('Laser mode enabled on the controller ($32=1)');
+      else if (line.startsWith('error:7') && !eepromNoted) {
+        eepromNoted = true;
+        toast('Controller note — error:7 = EEPROM read failed; it keeps running on its default settings', 'info');
+      }
     };
     this.grbl = g;
     this.updatePanel(false);
@@ -2462,6 +2569,11 @@ export class App {
     const g = this.grbl;
     this.grbl = null;
     this.goMode = false;
+    this.cursorMode = false;
+    this.originOffset = { x: 0, y: 0 };
+    const w = this.pieceWaiter;
+    this.pieceWaiter = null;
+    w?.reject(new CancelledError('Disconnected'));
     await g?.disconnect();
     this.onMachineStatus(g?.status ?? { state: 'offline', wpos: null, mpos: null, feed: 0, spindle: 0, version: '', settings: new Map() });
     this.updatePanel(false);
@@ -2492,6 +2604,13 @@ export class App {
     if (xEl) xEl.textContent = connected && pos ? fmtNum(pos.x, 1) : '—';
     const yEl = q('[data-m-y]');
     if (yEl) yEl.textContent = connected && pos ? fmtNum(pos.y, 1) : '—';
+    const cursorEl = q('[data-cursor-pos]');
+    if (cursorEl) {
+      cursorEl.textContent =
+        connected && pos
+          ? `Sheet cursor: ${fmtNum(pos.x + this.originOffset.x, 1)}, ${fmtNum(pos.y + this.originOffset.y, 1)} mm`
+          : 'Sheet cursor: —';
+    }
     this.draw();
   }
 
@@ -2507,22 +2626,68 @@ export class App {
     this.jogStep = v;
   }
 
+  /** Controller work position right now (WPos, falling back to MPos). */
+  private controllerPos(): Vec2 | null {
+    const p = this.grbl?.status.wpos ?? this.grbl?.status.mpos;
+    return p ? { x: p.x, y: p.y } : null;
+  }
+
+  /** Where the real laser head currently sits on the sheet (controller position + software zero). */
+  sheetCursor(): Vec2 | null {
+    const p = this.controllerPos();
+    return p ? { x: p.x + this.originOffset.x, y: p.y + this.originOffset.y } : null;
+  }
+
+  /** Sheet (0, 0) in controller work coordinates. */
+  private originInController(): Vec2 {
+    return { x: -this.originOffset.x, y: -this.originOffset.y };
+  }
+
+  /** Software zero only: the real head's current position becomes sheet 0, 0 (no controller command). */
   async zeroHere(): Promise<void> {
     if (!this.grbl?.isConnected) {
       toast('Connect the laser first', 'err');
       return;
     }
-    try {
-      await this.grbl.setWorkZero();
-      toast('Work zero set — the head sits at sheet 0, 0', 'ok');
-    } catch (e) {
-      toast((e as Error).message, 'err');
+    const p = await this.grbl.queryPosition(600);
+    if (!this.grbl?.isConnected) return;
+    this.originOffset = { x: -p.x, y: -p.y };
+    this.cursorMode = false;
+    this.updatePanel(false);
+    this.draw();
+    toast('Zero here — the real head position is now sheet 0, 0 (software only)', 'ok');
+  }
+
+  toggleCursorMode(): void {
+    if (!this.cursorMode && !this.grbl?.isConnected) {
+      toast('Connect the laser first', 'err');
+      return;
     }
+    this.cursorMode = !this.cursorMode;
+    if (this.cursorMode) this.goMode = false;
+    this.updatePanel(false);
+    this.draw();
+  }
+
+  /** "Set cursor position" tap: move only the software cursor to `sheet` (where the real head is now). */
+  private async placeCursorAt(sheet: Vec2): Promise<void> {
+    if (!this.grbl?.isConnected) {
+      toast('Connect the laser first', 'err');
+      return;
+    }
+    const p = await this.grbl.queryPosition(600);
+    if (!this.grbl?.isConnected) return;
+    this.originOffset = { x: sheet.x - p.x, y: sheet.y - p.y };
+    this.cursorMode = false;
+    this.updatePanel(false);
+    this.draw();
+    toast(`New cursor position at ${fmtNum(sheet.x, 1)}, ${fmtNum(sheet.y, 1)} mm`, 'ok');
   }
 
   goToOrigin(): void {
     if (!this.grbl?.isConnected) return;
-    void this.grbl.goTo(0, 0).catch((e: Error) => toast(e.message, 'err'));
+    const t = this.originInController();
+    void this.grbl.goTo(t.x, t.y).catch((e: Error) => toast(e.message, 'err'));
   }
 
   toggleGoMode(): void {
@@ -2531,8 +2696,24 @@ export class App {
       return;
     }
     this.goMode = !this.goMode;
+    if (this.goMode) this.cursorMode = false;
     this.updatePanel(false);
     this.draw();
+  }
+
+  /** Read `$$` settings from the controller again on demand and show them in the panel. */
+  async readEeprom(): Promise<void> {
+    if (!this.grbl?.isConnected) {
+      toast('Connect the laser first', 'err');
+      return;
+    }
+    try {
+      const map = await this.grbl.readSettingsNow();
+      this.updatePanel(false);
+      toast(`Read ${map.size} settings from controller EEPROM`, 'ok');
+    } catch (e) {
+      toast((e as Error).message, 'err');
+    }
   }
 
   async unlock(): Promise<void> {
@@ -2629,19 +2810,60 @@ export class App {
     await this.runJob(job, 'Tracing');
   }
 
+  private waitForContinue(): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      this.pieceWaiter = { resolve, reject };
+    });
+  }
+
+  /** Wait until GRBL reports idle so the last moves have actually finished before pausing. */
+  private async waitForMachineIdle(timeoutMs = 15000): Promise<void> {
+    const t0 = Date.now();
+    while (Date.now() - t0 < timeoutMs) {
+      if (!this.grbl?.isConnected) return;
+      if (this.grbl.status.state === 'idle') return;
+      await new Promise<void>((r) => window.setTimeout(r, 80));
+    }
+  }
+
   private async runJob(job: Job, title: string): Promise<void> {
     if (!this.grbl?.isConnected || this.isBusy()) return;
     this.goMode = false;
-    this.job = { phase: 'running', title, done: 0, total: job.lines.length, started: Date.now() };
+    this.cursorMode = false;
+    unlockAudio(); // this runs inside the click that started the job, so chimes are allowed later
+    // Pause rows in the layout split the program into chunks; without them it is one chunk
+    // Every chunk is translated from sheet coordinates into controller work coordinates.
+    const chunks = jobChunks(job).map((c) =>
+      shiftProgram(c, -this.originOffset.x, -this.originOffset.y),
+    );
+    const total = chunks.reduce((n, c) => n + c.length, 0);
+    this.job = { phase: 'running', title, done: 0, total, started: Date.now() };
     this.updatePanel(false);
     this.updateJobCard();
     void this.requestWakeLock();
+    let sent = 0;
     try {
-      await this.grbl.stream(job.lines, (done) => {
-        this.job.done = done;
-        this.scheduleJobCard();
-      });
+      for (let ci = 0; ci < chunks.length; ci++) {
+        if (ci > 0) {
+          // a Pause row sits here: the laser is off and the head rests until the user presses Continue
+          this.job.phase = 'waiting';
+          this.updateJobCard();
+          toast('Paused — press Continue when you are ready', 'info');
+          playPauseChime();
+          await this.waitForContinue();
+        }
+        this.job.phase = 'running';
+        this.updateJobCard();
+        await this.grbl.stream(chunks[ci], (done) => {
+          this.job.done = sent + done;
+          this.scheduleJobCard();
+        });
+        sent += chunks[ci].length;
+        this.job.done = sent;
+        if (ci < chunks.length - 1) await this.waitForMachineIdle();
+      }
       this.job.phase = 'done';
+      playDoneChime();
       toast(`${title} finished`, 'ok');
     } catch (e) {
       if (e instanceof CancelledError) this.job.phase = 'idle';
@@ -2650,6 +2872,7 @@ export class App {
         toast((e as Error).message, 'err');
       }
     } finally {
+      this.pieceWaiter = null;
       this.releaseWakeLock();
       this.updateJobCard();
       this.draw();
@@ -2678,11 +2901,13 @@ export class App {
     this.jobTitle.textContent =
       j.phase === 'paused'
         ? `${j.title} · paused`
-        : j.phase === 'done'
-          ? `${j.title} · finished`
-          : j.phase === 'error'
-            ? `${j.title} · stopped`
-            : `${j.title}…`;
+        : j.phase === 'waiting'
+          ? `${j.title} · paused between pieces`
+          : j.phase === 'done'
+            ? `${j.title} · finished`
+            : j.phase === 'error'
+              ? `${j.title} · stopped`
+              : `${j.title}…`;
     this.jobPct.textContent = `${pct.toFixed(0)} %`;
     this.jobBar.style.width = `${pct}%`;
     const elapsed = j.started ? (Date.now() - j.started) / 1000 : 0;
@@ -2690,8 +2915,12 @@ export class App {
     this.jobMeta.textContent =
       j.phase === 'error'
         ? 'Check the machine, then dismiss.'
-        : `${j.done} / ${j.total} steps · ${fmtTime(elapsed)}${remaining > 1 ? ` · ~${fmtTime(remaining)} left` : ''}`;
-    this.jobPauseBtn.textContent = j.phase === 'paused' ? 'Resume' : 'Pause';
+        : j.phase === 'waiting'
+          ? `Laser off — press Continue to keep plotting. ${fmtTime(elapsed)} elapsed.`
+          : `${j.done} / ${j.total} steps · ${fmtTime(elapsed)}${remaining > 1 ? ` · ~${fmtTime(remaining)} left` : ''}`;
+    this.jobPauseBtn.textContent =
+      j.phase === 'waiting' ? 'Continue' : j.phase === 'paused' ? 'Resume' : 'Pause';
+    this.jobPauseBtn.classList.toggle('primary', j.phase === 'waiting');
     this.jobPauseBtn.hidden = j.phase === 'done' || j.phase === 'error';
     this.jobStopBtn.textContent = j.phase === 'done' || j.phase === 'error' ? 'Dismiss' : 'Stop';
     if (j.phase === 'done' || j.phase === 'error') {
@@ -2715,6 +2944,14 @@ export class App {
     } else if (j.phase === 'paused') {
       this.grbl?.resume();
       j.phase = 'running';
+    } else if (j.phase === 'waiting') {
+      unlockAudio();
+      const w = this.pieceWaiter;
+      this.pieceWaiter = null;
+      j.phase = 'running';
+      this.updateJobCard();
+      w?.resolve();
+      return;
     }
     this.updateJobCard();
   }
@@ -2727,6 +2964,9 @@ export class App {
       return;
     }
     this.grbl?.softReset();
+    const w = this.pieceWaiter;
+    this.pieceWaiter = null;
+    w?.reject(new CancelledError('Stopped'));
     this.job = { ...j, phase: 'idle' };
     this.updateJobCard();
     toast('Stopped');
@@ -3431,8 +3671,10 @@ export class App {
 
   private drawHead(ctx: CanvasRenderingContext2D): void {
     if (!this.grbl?.isConnected) return;
-    const pos = this.grbl.status.wpos ?? this.grbl.status.mpos;
-    if (!pos) return;
+    const base = this.grbl.status.wpos ?? this.grbl.status.mpos;
+    if (!base) return;
+    // the software cursor follows the real head offset by the sheet origin set with Zero here / Set cursor position
+    const pos = { x: base.x + this.originOffset.x, y: base.y + this.originOffset.y };
     const px = (n: number): number => n / this.view.scale;
     const r = px(7);
     ctx.save();

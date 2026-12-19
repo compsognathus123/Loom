@@ -12,7 +12,7 @@ import {
   rotateAround,
   roundTo,
 } from './geometry';
-import { generatePattern } from './pattern';
+import { generatePattern, normaliseWeaveStyle } from './pattern';
 import {
   SANS,
   TEXT_DEFAULTS,
@@ -60,11 +60,11 @@ export function findItem(doc: Doc, id: string): Item | undefined {
 }
 
 export function findEntry(doc: Doc, id: string): Entry | undefined {
-  return doc.layout.find((e) => e.id === id);
+  return doc.layout.find((e): e is Entry => e.id === id && e.op !== 'pause');
 }
 
 export function defaultPattern(): Pattern {
-  return { n: 90, t: 37, float: false, phase: 0, margin: 0 };
+  return { n: 90, t: 37, float: false, phase: 0, margin: 0, style: 'envelope' };
 }
 
 export function canFill(item: Item): boolean {
@@ -220,7 +220,7 @@ export function itemPatternSig(item: Item): string {
     item.kind === 'circle'
       ? `c:${r4(item.points[0]?.x ?? 0)},${r4(item.points[0]?.y ?? 0)},${r4(item.radius ?? 1)}`
       : item.points.map((q) => `${r4(q.x)},${r4(q.y)}`).join(';');
-  return `${item.kind}|${geo}|${p.n}|${p.t}|${p.float ? 1 : 0}|${r4(p.phase)}|${r4(p.margin)}`;
+  return `${item.kind}|${geo}|${p.n}|${p.t}|${p.float ? 1 : 0}|${r4(p.phase)}|${r4(p.margin)}|${normaliseWeaveStyle(p.style)}`;
 }
 
 /** Cached world-space string segments for an item (same array while unchanged). */
@@ -247,7 +247,7 @@ export function demoDoc(): Doc {
       points: [{ x: 266, y: 236 }],
       radius: 112,
       rotation: 0,
-      pattern: { n: 121, t: 2, float: false, phase: 0, margin: 0 },
+      pattern: { n: 121, t: 2, float: false, phase: 0, margin: 0, style: 'envelope' },
     },
     {
       id: 'demo-poly',
@@ -261,7 +261,7 @@ export function demoDoc(): Doc {
         { x: 52, y: 170 },
       ],
       rotation: 0,
-      pattern: { n: 84, t: 31, float: false, phase: 0, margin: 0 },
+      pattern: { n: 84, t: 31, float: false, phase: 0, margin: 0, style: 'envelope' },
     },
   ];
   doc.counters = { polygon: 1, circle: 1, line: 0, text: 0 };
@@ -302,6 +302,7 @@ function readPattern(raw: unknown): Pattern | null {
     float,
     phase: clamp(finite(p.phase, 0), 0, 1),
     margin: clamp(finite(p.margin, 0), -20, 20),
+    style: normaliseWeaveStyle(p.style),
   };
 }
 
@@ -376,9 +377,15 @@ export function sanitizeDoc(raw: unknown): Doc | null {
   for (const rawEntry of rawLayout) {
     if (!rawEntry || typeof rawEntry !== 'object') continue;
     const en = rawEntry as Record<string, unknown>;
+    const op = en.op;
+    if (op === 'pause') {
+      const id = typeof en.id === 'string' && en.id && !entryIds.has(en.id) ? en.id : newId();
+      entryIds.add(id);
+      doc.layout.push({ id, op: 'pause' });
+      continue;
+    }
     const item = doc.items.find((i) => i.id === en.itemId);
     if (!item) continue;
-    const op = en.op;
     if (op !== 'pattern' && op !== 'outline' && op !== 'line' && op !== 'fill') continue;
     if (!opAllowed(item, op)) continue;
     const id = typeof en.id === 'string' && en.id && !entryIds.has(en.id) ? en.id : newId();
