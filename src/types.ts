@@ -5,7 +5,7 @@ export interface Vec2 {
 
 export type Kind = 'polygon' | 'circle' | 'line' | 'text';
 
-export type WeaveStyle = 'envelope' | 'star' | 'rose' | 'gear';
+export type WeaveStyle = 'classic' | 'rose';
 
 export interface Pattern {
   /** number of strings / perimeter points */
@@ -17,7 +17,7 @@ export interface Pattern {
   phase: number;
   /** outward bleed in mm */
   margin: number;
-  /** weave formula; older files without it mean 'envelope' */
+  /** weave formula; older files without it (or with legacy styles) are read as 'classic' */
   style?: WeaveStyle;
 }
 

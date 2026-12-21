@@ -7,6 +7,7 @@ import {
   canFill,
   isEqui,
   itemBBox,
+  itemsByName,
   kindLabel,
   lineAngle,
   lineLength,
@@ -115,11 +116,13 @@ function geoField(
   return ctl.el;
 }
 
-function colorRow(app: App, item: Item): HTMLElement {
+function colorRow(app: App, items: Item[]): HTMLElement {
   const wrap = h('div', 'color-row');
   const sw = h('div', 'swatches');
+  const first = items[0];
   for (const c of COLORS) {
-    const b = h('button', `swatch${item.color.toLowerCase() === c.toLowerCase() ? ' on' : ''}`);
+    const on = items.length > 0 && items.every((i) => i.color.toLowerCase() === c.toLowerCase());
+    const b = h('button', `swatch${on ? ' on' : ''}`);
     b.type = 'button';
     b.style.background = c;
     b.title = c;
@@ -133,7 +136,7 @@ function colorRow(app: App, item: Item): HTMLElement {
   }
   const custom = h('input', 'color');
   custom.type = 'color';
-  custom.value = /^#[0-9a-fA-F]{6}$/.test(item.color) ? item.color : COLORS[0];
+  custom.value = first && /^#[0-9a-fA-F]{6}$/.test(first.color) ? first.color : COLORS[0];
   custom.title = 'Custom colour';
   custom.setAttribute('aria-label', 'Custom colour');
   custom.addEventListener('input', () => app.setItemColor(custom.value));
@@ -331,10 +334,11 @@ function drawPanel(app: App): HTMLElement[] {
       }),
     );
     out.push(row);
-    if (app.clipboard) {
+    if (app.clipboard?.length) {
+      const clip = app.clipboard;
       out.push(
         btnRow(
-          button(`Paste ${kindLabel(app.clipboard.kind).toLowerCase()}`, {
+          button(clip.length === 1 ? `Paste ${kindLabel(clip[0].kind).toLowerCase()}` : `Paste ${clip.length} shapes`, {
             cls: 'ghost',
             icon: 'copy',
             onClick: () => app.paste(),
@@ -344,6 +348,9 @@ function drawPanel(app: App): HTMLElement[] {
     }
     return out;
   }
+
+  const items = app.selectedItems();
+  if (items.length > 1) return multiDrawPanel(app, items);
 
   if (app.isOutsideSheet(item)) {
     out.push(note('Part of this shape sits outside the work area.', 'warnline'));
@@ -372,15 +379,20 @@ function drawPanel(app: App): HTMLElement[] {
   }
 
   // geometry
-  const geo = h('div', 'geo');
+  const geo = h('div', item.kind === 'polygon' ? 'geo geo-poly' : 'geo');
   if (item.kind === 'polygon') {
-    geo.append(
-      geoField(app, 'x', 'X', 'mm'),
-      geoField(app, 'y', 'Y', 'mm'),
-      geoField(app, 'w', 'W', 'mm'),
-      geoField(app, 'h', 'H', 'mm'),
-      geoField(app, 'rot', 'Rotation', '°', 1, 1),
-    );
+    geo.append(geoField(app, 'x', 'X', 'mm'), geoField(app, 'y', 'Y', 'mm'));
+    const wh = h('div', 'geo-wh');
+    const lock = h('button', `lock-btn${app.aspectLocked ? ' on' : ''}`);
+    lock.type = 'button';
+    lock.dataset.lock = '';
+    lock.title = app.aspectLocked ? 'Aspect ratio locked — click to unlock W / H' : 'Lock aspect ratio between W and H';
+    lock.setAttribute('aria-label', app.aspectLocked ? 'Unlock aspect ratio' : 'Lock aspect ratio');
+    lock.setAttribute('aria-pressed', app.aspectLocked ? 'true' : 'false');
+    lock.innerHTML = iconSvg(app.aspectLocked ? 'lock' : 'unlock', 15);
+    lock.addEventListener('click', () => app.toggleAspectLock());
+    wh.append(geoField(app, 'w', 'W', 'mm'), lock, geoField(app, 'h', 'H', 'mm'));
+    geo.append(wh, geoField(app, 'rot', 'Rotation', '°', 1, 1));
     if (isEqui(item)) {
       geo.append(
         geoField(app, 'triang', 'Base angle', '°', 1, 1),
@@ -413,7 +425,7 @@ function drawPanel(app: App): HTMLElement[] {
   out.push(
     note(
       item.kind === 'polygon'
-        ? 'X / Y is the bottom-left corner of the bounding box.'
+        ? 'X / Y is the bottom-left corner of the bounding box. The lock between W and H keeps the shape’s aspect ratio.'
         : item.kind === 'circle'
           ? 'X / Y is the centre.'
           : item.kind === 'text'
@@ -422,6 +434,22 @@ function drawPanel(app: App): HTMLElement[] {
       'note fine',
     ),
   );
+  if (item.kind === 'polygon') {
+    const addNode = button('Add node', {
+      cls: 'ghost small add-node',
+      icon: 'plus',
+      title: 'Add a node at the middle of the longest edge — or double-click / double-tap any edge on the sheet',
+      onClick: () => app.addNodeLongestEdge(),
+    });
+    addNode.dataset.addnode = '';
+    out.push(btnRow(addNode));
+    out.push(
+      note(
+        'Double-click an edge on the sheet (double-tap on touch) to add a node right there; double-click a node to remove it (3 nodes minimum). <b>Add node</b> puts one on the middle of the longest edge.',
+        'note fine',
+      ),
+    );
+  }
   if (isEqui(item)) {
     out.push(
       note(
@@ -520,16 +548,143 @@ function drawPanel(app: App): HTMLElement[] {
   }
 
   out.push(secLabel('Colour'));
-  out.push(colorRow(app, item));
+  out.push(colorRow(app, [item]));
 
   // actions
   out.push(
+    btnRow(
+      button('To back', {
+        cls: 'ghost',
+        icon: 'toBack',
+        title: 'Send to back (bottom of the drawing)',
+        onClick: () => app.sendToBack(),
+      }),
+      button('To front', {
+        cls: 'ghost',
+        icon: 'toFront',
+        title: 'Bring to front (top of the drawing)',
+        onClick: () => app.bringToFront(),
+      }),
+    ),
     btnRow(
       button('Duplicate', { cls: 'ghost', icon: 'copy', onClick: () => app.duplicateSelected() }),
       button('Delete', { cls: 'ghost danger-text', icon: 'trash', onClick: () => app.deleteSelected() }),
     ),
   );
 
+  return out;
+}
+
+/** Group geometry field for a multi-selection (X/Y move, W/H scale the whole selection). */
+function groupGeoField(
+  app: App,
+  field: 'x' | 'y' | 'w' | 'h',
+  label: string,
+  unit: string,
+): HTMLElement {
+  const read = (): number | null => {
+    const b = app.selectionBBox();
+    if (!b) return null;
+    return field === 'x' ? b.minX : field === 'y' ? b.minY : field === 'w' ? b.w : b.h;
+  };
+  const ctl = numField({
+    label,
+    value: read() ?? 0,
+    unit,
+    decimals: 1,
+    step: 0.1,
+    onInput: (v) => app.editSelectionGeo(field, v),
+    onCommit: () => app.commitEdit(),
+  });
+  app.onLive(() => {
+    const v = read();
+    if (v === null) return;
+    if (document.activeElement !== ctl.input) ctl.set(v);
+  });
+  ctl.el.dataset.mgeo = field;
+  return ctl.el;
+}
+
+/** Inspector when several shapes are selected: shared name, geometry, colour and actions. */
+function multiDrawPanel(app: App, items: Item[]): HTMLElement[] {
+  const out: HTMLElement[] = [];
+  out.push(panelHead('Drawing', `${items.length} shapes selected`));
+
+  // shared base name → every selected shape becomes "<name> 1" … "<name> N" in drawing order
+  const nameWrap = h('div', 'field');
+  const nameInp = h('input', 'num text');
+  nameInp.type = 'text';
+  nameInp.value = app.selectionNameBase() ?? '';
+  nameInp.placeholder = 'Name all…';
+  nameInp.maxLength = 40;
+  nameInp.dataset.mname = '';
+  nameInp.setAttribute('aria-label', 'Name all selected shapes');
+  nameInp.addEventListener('input', () => app.setSelectionName(nameInp.value));
+  nameInp.addEventListener('change', () => app.commitEdit());
+  app.onLive(() => {
+    if (document.activeElement === nameInp) return;
+    const base = app.selectionNameBase() ?? '';
+    if (nameInp.value !== base) nameInp.value = base;
+  });
+  nameWrap.append(h('span', 'flabel', 'Name'), nameInp);
+  out.push(nameWrap);
+  out.push(
+    note(
+      `Every selected shape gets this name with <b>1</b> … <b>${items.length}</b> appended, in drawing order — e.g. “Star 1”, “Star 2”.`,
+      'note fine',
+    ),
+  );
+  out.push(
+    note(
+      `Selected: <b>${items
+        .slice(0, 5)
+        .map((i) => escapeHtml(i.name))
+        .join(', ')}</b>${items.length > 5 ? ` … +${items.length - 5}` : ''}. ` +
+        'Ctrl/⌘/Shift-click or long-press on touch adds or removes shapes. Ctrl-drag (⌘-drag) on the sheet draws a selection box that adds every shape it touches. Drag any member to move the group; use the box corners to resize and the knob to rotate.',
+      'note fine',
+    ),
+  );
+
+  const geo = h('div', 'geo');
+  geo.append(
+    groupGeoField(app, 'x', 'X', 'mm'),
+    groupGeoField(app, 'y', 'Y', 'mm'),
+    groupGeoField(app, 'w', 'W', 'mm'),
+    groupGeoField(app, 'h', 'H', 'mm'),
+  );
+  out.push(secLabel('Geometry'));
+  out.push(geo);
+  out.push(
+    note(
+      'X / Y is the bottom-left of the selection and moves every selected shape. W / H scale the whole selection evenly around that corner.',
+      'note fine',
+    ),
+  );
+
+  out.push(secLabel('Colour'));
+  out.push(colorRow(app, items));
+  out.push(note('Pattern, text and per-shape details are edited one shape at a time.', 'note fine'));
+
+  out.push(
+    btnRow(
+      button('To back', {
+        cls: 'ghost',
+        icon: 'toBack',
+        title: 'Send selection to back (bottom of the drawing)',
+        onClick: () => app.sendToBack(),
+      }),
+      button('To front', {
+        cls: 'ghost',
+        icon: 'toFront',
+        title: 'Bring selection to front (top of the drawing)',
+        onClick: () => app.bringToFront(),
+      }),
+    ),
+    btnRow(
+      button('Duplicate', { cls: 'ghost', icon: 'copy', onClick: () => app.duplicateSelected() }),
+      button('Delete', { cls: 'ghost danger-text', icon: 'trash', onClick: () => app.deleteSelected() }),
+    ),
+  );
   return out;
 }
 
@@ -824,8 +979,22 @@ function layoutPanel(app: App): HTMLElement[] {
     cb.type = 'checkbox';
     cb.checked = app.layoutSelection.has(entry.id);
     cb.setAttribute('aria-label', `Select ${item.name} ${OP_LABEL[entry.op]}`);
-    cb.addEventListener('change', () => {
-      app.toggleEntrySelected(entry.id);
+    check.title = 'Click to tick · Shift-click ticks every job row from the last ticked one';
+    // Shift-click ticks the whole range from the last clicked row. `change` carries no
+    // modifier keys, so remember Shift from the pointerdown and act on the click.
+    let shiftHeld = false;
+    check.addEventListener('pointerdown', (e) => {
+      shiftHeld = e.shiftKey;
+    });
+    check.addEventListener('mousedown', (e) => {
+      if (e.shiftKey) shiftHeld = true;
+    });
+    cb.addEventListener('click', (e) => {
+      const range = e.shiftKey || shiftHeld;
+      shiftHeld = false;
+      // Shift-click only ever adds ticks, so stop the checkbox from toggling itself off
+      if (range) e.preventDefault();
+      app.toggleEntrySelected(entry.id, range);
       app.updatePanel();
     });
     check.append(cb, h('span'));
@@ -917,7 +1086,8 @@ export function addDialogBody(app: App): HTMLElement {
     body.append(note('Nothing drawn yet — create a shape in the Drawing section first.', 'note'));
     return body;
   }
-  for (const item of doc.items) {
+  // sorted by name (natural order) — Add All adds the rows in this same order
+  for (const item of itemsByName(doc.items)) {
     const row = h('div', 'addrow');
     const dot = h('span', 'dot');
     dot.style.background = item.color;
@@ -955,9 +1125,16 @@ export function addDialogBody(app: App): HTMLElement {
     ),
   );
   const foot = h('div', 'dialog-actions');
+  const addAll = button('Add All', {
+    cls: 'ghost add-all',
+    icon: 'plus',
+    title: 'Choose Fills (patterns), Outlines or Both — in the dialog’s name order',
+    onClick: () => app.openAddAllDialog(),
+  });
+  addAll.dataset.close = '';
   const done = button('Done', { cls: 'primary' });
   done.dataset.close = '';
-  foot.append(done);
+  foot.append(addAll, done);
   body.append(foot);
   return body;
 }

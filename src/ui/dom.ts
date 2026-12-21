@@ -151,7 +151,9 @@ export function rangeField(o: RangeOpts): RangeCtl {
   slider.setAttribute('aria-label', o.label);
 
   const clampToRange = (v: number): number => Math.min(Number(slider.max), Math.max(Number(slider.min), v));
+  let cur = o.value;
   const set = (v: number): void => {
+    cur = v;
     slider.value = String(clampToRange(v));
     num.value = fmtNum(v, decimals);
   };
@@ -160,13 +162,11 @@ export function rangeField(o: RangeOpts): RangeCtl {
     const v = Number(slider.value);
     const r = o.onInput(v);
     const applied = typeof r === 'number' ? r : v;
-    num.value = fmtNum(applied, decimals);
-    if (typeof r === 'number' && r !== v) slider.value = String(r);
+    set(applied);
   });
+  // `change` only normalises + commits: never re-apply to whatever is selected now
   slider.addEventListener('change', () => {
-    const v = Number(slider.value);
-    const r = o.onInput(v);
-    set(typeof r === 'number' ? r : v);
+    set(cur);
     o.onCommit?.();
   });
 
@@ -175,17 +175,11 @@ export function rangeField(o: RangeOpts): RangeCtl {
     if (v === null) return;
     const r = o.onInput(v);
     const applied = typeof r === 'number' ? r : v;
+    cur = applied;
     slider.value = String(clampToRange(applied));
   });
   num.addEventListener('change', () => {
-    const v = evalNumeric(num.value);
-    if (v === null) {
-      set(Number(slider.value));
-      o.onCommit?.();
-      return;
-    }
-    const r = o.onInput(v);
-    set(typeof r === 'number' ? r : clampToRange(v));
+    set(cur);
     o.onCommit?.();
   });
   num.addEventListener('keydown', (e) => {
@@ -257,15 +251,10 @@ export function numField(o: NumOpts): NumCtl {
     const r = o.onInput(v);
     cur = typeof r === 'number' ? r : v;
   });
+  // `change` only normalises + commits the already-applied value: it must not
+  // re-run onInput, which would apply it to whatever shape is selected by then.
   inp.addEventListener('change', () => {
-    const v = evalNumeric(inp.value);
-    if (v === null) {
-      inp.value = fmtNum(cur, decimals);
-    } else {
-      const r = o.onInput(v);
-      cur = typeof r === 'number' ? r : v;
-      inp.value = fmtNum(cur, decimals);
-    }
+    inp.value = fmtNum(cur, decimals);
     o.onCommit?.();
   });
   inp.addEventListener('keydown', (e) => {

@@ -30,16 +30,10 @@ export interface WeaveStyleInfo {
 
 export const WEAVE_STYLES: WeaveStyleInfo[] = [
   {
-    id: 'envelope',
-    label: 'Envelope',
+    id: 'classic',
+    label: 'Classic',
     tLabel: 'Factor T',
-    hint: 'String i joins perimeter point i to point T·i — integer T gives classic envelopes (2 cardioid, 3 nephroid…); fractional T drifts.',
-  },
-  {
-    id: 'star',
-    label: 'Star',
-    tLabel: 'Step T',
-    hint: 'Each string jumps T points along the outline — crisp star polygons and rosettes (try T between 2 and N−1).',
+    hint: 'String i joins perimeter point i to point T·i — classic envelopes (2 cardioid, 3 nephroid…); try other T values and Rotate.',
   },
   {
     id: 'rose',
@@ -47,16 +41,11 @@ export const WEAVE_STYLES: WeaveStyleInfo[] = [
     tLabel: 'Petals T',
     hint: 'Strings trace a rose curve r = cos(T·θ) around the centre of the shape — T is the petal count (try 4, 5, 6, 7).',
   },
-  {
-    id: 'gear',
-    label: 'Gear',
-    tLabel: 'Twist T',
-    hint: 'One unbroken thread zigzags from the outer outline to a smaller inner copy and back, turning T times — gears and spools (try 2–9).',
-  },
 ];
 
+/** Also maps legacy styles from older projects ('envelope', 'star', 'gear') to 'classic'. */
 export function normaliseWeaveStyle(v: unknown): WeaveStyle {
-  return v === 'star' || v === 'rose' || v === 'gear' ? v : 'envelope';
+  return v === 'rose' ? 'rose' : 'classic';
 }
 
 export function weaveStyleInfo(v: unknown): WeaveStyleInfo {
@@ -65,16 +54,9 @@ export function weaveStyleInfo(v: unknown): WeaveStyleInfo {
 }
 
 /** A T value that shows a style off when the user switches to it. */
-export function defaultTForStyle(style: WeaveStyle, n: number): number {
-  const count = Math.max(3, Math.floor(n));
-  if (style === 'star') return Math.max(2, Math.min(count - 1, Math.round(count / 3) + 1));
-  if (style === 'rose') return 5;
-  if (style === 'gear') return 7;
-  return 37;
+export function defaultTForStyle(style: WeaveStyle, _n: number): number {
+  return style === 'rose' ? 5 : 37;
 }
-
-/** Ratio of the inner rail to the outer frame for the gear weave. */
-export const GEAR_INNER = 0.55;
 
 /** An inset is valid only while every edge keeps its direction and the area does not flip. */
 function frameCollapsed(ring: Ring, frame: Ring): boolean {
@@ -94,10 +76,8 @@ function frameCollapsed(ring: Ring, frame: Ring): boolean {
 
 /**
  * String-art weaves inside a closed frame (arc length along the perimeter is 0..1):
- *   envelope: start = i/N,           end = (T·i/N) % 1        classic modular envelopes
- *   star:     start = i/N,           end = (i + T)/N           step-star polygons
- *   gear:     one unbroken thread: outer(i/N) → inner(T·i/N) → outer((i+1)/N) → …  spools/gears
- *   rose:     a rose curve r = cos(T·θ) sampled N times and joined in order
+ *   classic: start = i/N, end = (T·i/N) % 1 — the classic envelope / times-table weave
+ *   rose:    a rose curve r = cos(T·θ) sampled N times and joined in order
  * `phase` shifts/rotates the weave, `margin` grows (or insets) the frame in mm.
  * Every string is clipped to the frame.
  */
@@ -141,30 +121,11 @@ export function generatePattern(ring: Ring, p: Pattern): PatternResult {
       return { x: c.x + r * Math.cos(th), y: c.y + r * Math.sin(th) };
     };
     for (let i = 0; i < n; i++) addChord(at(i), at(i + 1));
-  } else if (style === 'gear') {
-    const c = ringCentroid(frame);
-    const innerRing = frame.map((q) => ({
-      x: c.x + (q.x - c.x) * GEAR_INNER,
-      y: c.y + (q.y - c.y) * GEAR_INNER,
-    }));
-    const outer = makePerimeter(frame);
-    const inner = makePerimeter(innerRing);
-    // One continuous thread: outer point i → inner point T·i → outer point i+1 → inner point T·(i+1) → …
-    // Every chord shares its end with the start of the next one, so the gear is one unbroken zigzag loop.
-    for (let i = 0; i < n; i++) {
-      const o = outer.at(i / n + phase);
-      const m = inner.at(frac((p.t * i) / n + phase));
-      addChord(o, m); // outer → inner
-      addChord(m, outer.at((i + 1) / n + phase)); // inner → next outer point
-    }
   } else {
     const perim = makePerimeter(frame);
     for (let i = 0; i < n; i++) {
       const a = perim.at(i / n + phase);
-      const b =
-        style === 'star'
-          ? perim.at(frac((i + p.t) / n + phase))
-          : perim.at(frac((p.t * i) / n + phase));
+      const b = perim.at(frac((p.t * i) / n + phase));
       addChord(a, b);
     }
   }

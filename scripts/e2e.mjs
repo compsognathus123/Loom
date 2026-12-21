@@ -77,11 +77,12 @@ const state = () =>
         id: i.id,
         kind: i.kind,
         name: i.name,
+        color: i.color,
         n: i.points.length,
         radius: i.radius,
         rotation: i.rotation,
         pattern: i.pattern
-          ? { n: i.pattern.n, t: i.pattern.t, margin: i.pattern.margin, phase: i.pattern.phase, style: i.pattern.style ?? 'envelope', float: !!i.pattern.float }
+          ? { n: i.pattern.n, t: i.pattern.t, margin: i.pattern.margin, phase: i.pattern.phase, style: i.pattern.style ?? 'classic', float: !!i.pattern.float }
           : null,
         text: i.text,
         font: i.font,
@@ -96,6 +97,7 @@ const state = () =>
       })),
       layout: a.doc.layout.map((e) => ({ id: e.id, itemId: e.itemId, op: e.op, power: e.power, speed: e.speed, passes: e.passes })),
       selected: it ? it.id : null,
+      selection: [...a.selection],
       draft: a.draft ? a.draft.kind : null,
       editor: !!a.editor,
       canUndo: a.hist.canUndo(),
@@ -446,40 +448,37 @@ const stages = {
       if (el && el.blur) el.blur();
     });
 
-    // ---------- weave styles: Envelope, Star, Rose, Gear
+    // ---------- weave styles: Classic and Rose only (Star / Gear removed, Envelope renamed Classic)
     const styleSeg = page.locator('.seg.weavestyle button');
-    const styleLabels = await styleSeg.allTextContents();
-    check('weave style selector offers Envelope, Star, Rose and Gear', styleLabels.join(',') === 'Envelope,Star,Rose,Gear', styleLabels.join(','));
-    await styleSeg.filter({ hasText: 'Star' }).click();
-    await page.waitForTimeout(260);
-    s = await state();
-    cp = s.items.find((i) => i.kind === 'circle')?.pattern;
-    check('Star style is stored and gets its Step T preset (41 for 120 strings)', cp?.style === 'star' && cp?.t === 41, JSON.stringify({ style: cp?.style, t: cp?.t }));
+    const styleLabels = (await styleSeg.allTextContents()).map((x) => x.trim());
+    check('weave style selector offers only Classic and Rose', styleLabels.join(',') === 'Classic,Rose', styleLabels.join(','));
     check(
-      'T field is relabelled for the style (Step T) with its hint',
-      (await page.locator('.field', { hasText: 'Step T' }).count()) === 1 && /jumps T points/.test(await page.locator('#panel').innerText()),
+      'Star, Gear and Envelope are gone from the selector',
+      (await styleSeg.filter({ hasText: 'Star' }).count()) === 0 &&
+        (await styleSeg.filter({ hasText: 'Gear' }).count()) === 0 &&
+        (await styleSeg.filter({ hasText: 'Envelope' }).count()) === 0,
     );
-    await shot('09g-weave-star');
+    check('Classic is the active style and keeps Factor T = 37', cp?.style === 'classic' && cp?.t === 37, JSON.stringify({ style: cp?.style, t: cp?.t }));
     await styleSeg.filter({ hasText: 'Rose' }).click();
     await page.waitForTimeout(260);
     s = await state();
     cp = s.items.find((i) => i.kind === 'circle')?.pattern;
     check('Rose style is stored with Petals T = 5', cp?.style === 'rose' && cp?.t === 5, JSON.stringify({ style: cp?.style, t: cp?.t }));
-    check('T field is relabelled Petals T', (await page.locator('.field', { hasText: 'Petals T' }).count()) === 1);
+    check(
+      'T field is relabelled Petals T with the rose hint',
+      (await page.locator('.field', { hasText: 'Petals T' }).count()) === 1 && /rose curve/.test(await page.locator('#panel').innerText()),
+    );
     await shot('09h-weave-rose');
-    await styleSeg.filter({ hasText: 'Gear' }).click();
+    // back to Classic (T returns to 37) so the rest of the flow keeps its preset
+    await styleSeg.filter({ hasText: 'Classic' }).click();
     await page.waitForTimeout(260);
     s = await state();
     cp = s.items.find((i) => i.kind === 'circle')?.pattern;
-    check('Gear style is stored with Twist T = 7', cp?.style === 'gear' && cp?.t === 7, JSON.stringify({ style: cp?.style, t: cp?.t }));
-    check('T field is relabelled Twist T', (await page.locator('.field', { hasText: 'Twist T' }).count()) === 1);
-    await shot('09i-weave-gear');
-    // back to the classic Envelope (T returns to 37) so the rest of the flow keeps its preset
-    await styleSeg.filter({ hasText: 'Envelope' }).click();
-    await page.waitForTimeout(260);
-    s = await state();
-    cp = s.items.find((i) => i.kind === 'circle')?.pattern;
-    check('switching back to Envelope restores Factor T = 37', cp?.style === 'envelope' && cp?.t === 37, JSON.stringify({ style: cp?.style, t: cp?.t }));
+    check('switching back to Classic restores Factor T = 37', cp?.style === 'classic' && cp?.t === 37, JSON.stringify({ style: cp?.style, t: cp?.t }));
+    check(
+      'Classic hint describes the classic envelope family',
+      (await page.locator('.field', { hasText: 'Factor T' }).count()) === 1 && /classic envelopes/.test(await page.locator('#panel').innerText()),
+    );
     await page.evaluate(() => {
       const el = document.activeElement;
       if (el && el.blur) el.blur();
@@ -493,7 +492,10 @@ const stages = {
     await page.waitForTimeout(150);
     s = await state();
     check('Ctrl+X cuts the selected shape', s.items.length === beforeCut - 1 && !s.items.some((i) => i.kind === 'circle'));
-    check('cut puts the shape on the clipboard', (await page.evaluate(() => window.app.clipboard?.kind)) === 'circle');
+    check(
+      'cut puts the shape on the clipboard',
+      await page.evaluate(() => Array.isArray(window.app.clipboard) && window.app.clipboard.length === 1 && window.app.clipboard[0]?.kind === 'circle'),
+    );
     await page.keyboard.press('Control+v');
     await page.waitForTimeout(150);
     s = await state();
@@ -815,8 +817,9 @@ const stages = {
     await page.getByRole('button', { name: 'Add selected' }).click();
     await page.waitForTimeout(150);
     check(
-      'a filled shape asks Pattern, Outline or Both',
+      'a filled shape asks Pattern, Outline or Both — dialog title "Add Circle 1" (no "as")',
       (await page.locator('.modal').isVisible()) &&
+        (await page.locator('.modal h2').innerText()) === 'Add Circle 1' &&
         (await page.locator('.modal .menurow b').allTextContents()).join(',') === 'Pattern,Outline,Both',
       (await page.locator('.modal .menurow b').allTextContents()).join(','),
     );
@@ -862,6 +865,191 @@ const stages = {
       s.layout.length === 5 && s.layout[4].op === 'line' && (await page.locator('.modal-backdrop').isHidden()),
     );
     await page.keyboard.press('Control+z');
+    await page.waitForTimeout(180);
+
+    // ---------- Add All button in the Add from drawing dialog (left of Done)
+    await page.getByRole('button', { name: 'Add from drawing' }).click();
+    await page.waitForTimeout(180);
+    const addAllBtn = page.locator('.modal .dialog-actions .add-all');
+    const doneBtn = page.locator('.modal .dialog-actions .btn', { hasText: 'Done' });
+    const ab = await addAllBtn.boundingBox();
+    const db = await doneBtn.boundingBox();
+    check(
+      'Add All button sits in the dialog footer, left of Done on the same row',
+      (await addAllBtn.count()) === 1 &&
+        (await addAllBtn.innerText()).includes('Add All') &&
+        !!ab &&
+        !!db &&
+        ab.x + ab.width <= db.x + 1 &&
+        Math.abs(ab.y + ab.height / 2 - (db.y + db.height / 2)) < 6,
+      JSON.stringify({ ab, db }),
+    );
+    const dialogNames = await page.locator('.modal .addrow .addname b').allTextContents();
+    check(
+      'Add from drawing lists the shapes sorted by name (Circle 1, Line 1, Polygon 1)',
+      dialogNames.join(',') === 'Circle 1,Line 1,Polygon 1',
+      dialogNames.join(','),
+    );
+    await shot('15a-add-all-dialog');
+    const beforeAll = (await state()).layout.length;
+    await addAllBtn.click();
+    await page.waitForTimeout(260);
+    const choiceTitles = await page.locator('.modal .menurow b').allTextContents();
+    check(
+      'Add All opens a chooser dialog with Fills (patterns), Outlines and Both',
+      (await page.locator('.modal h2').innerText()) === 'Add all shapes' &&
+        choiceTitles.join(',') === 'Fills (patterns),Outlines,Both' &&
+        /fill\/pattern first, then its outline/.test(await page.locator('.modal').innerText()) &&
+        (await state()).layout.length === beforeAll,
+      choiceTitles.join(','),
+    );
+    await shot('15b-add-all-chooser');
+    const choicePick = async (title) => {
+      const esc = title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      await page
+        .locator('.modal .menurow')
+        .filter({ has: page.locator('b', { hasText: new RegExp(`^${esc}$`) }) })
+        .click();
+    };
+    // Fills (patterns): only the patterned circle → one Pattern row
+    await choicePick('Fills (patterns)');
+    await page.waitForTimeout(280);
+    s = await state();
+    check(
+      'Add All → Fills adds only the patterned circle as Pattern (line and unfilled polygon skipped)',
+      s.layout.length === beforeAll + 1 &&
+        s.layout[beforeAll].op === 'pattern' &&
+        s.layout[beforeAll].itemId === s.items.find((i) => i.kind === 'circle').id &&
+        s.layout[beforeAll].passes === 1 &&
+        (await page.locator('.modal-backdrop').isHidden()),
+      JSON.stringify(s.layout.slice(beforeAll).map((e) => ({ op: e.op, passes: e.passes }))),
+    );
+    await page.keyboard.press('Control+z');
+    await page.waitForTimeout(200);
+    check('one undo removes the Add All Fills row', (await state()).layout.length === beforeAll);
+
+    // Outlines: one row per shape in name order (circle, line as Line, polygon)
+    await page.getByRole('button', { name: 'Add from drawing' }).click();
+    await page.waitForTimeout(180);
+    await page.locator('.modal .dialog-actions .add-all').click();
+    await page.waitForTimeout(220);
+    await choicePick('Outlines');
+    await page.waitForTimeout(280);
+    s = await state();
+    check(
+      'Add All → Outlines adds one row per shape in name order: Circle outline, Line, Polygon outline',
+      s.layout.length === beforeAll + 3 &&
+        JSON.stringify(s.layout.slice(beforeAll).map((e) => e.op)) === JSON.stringify(['outline', 'line', 'outline']) &&
+        s.layout.slice(beforeAll)[0].itemId === s.items.find((i) => i.kind === 'circle').id &&
+        s.layout.slice(beforeAll)[1].itemId === s.items.find((i) => i.kind === 'line').id &&
+        s.layout.slice(beforeAll)[2].itemId === s.items.find((i) => i.kind === 'polygon').id,
+      JSON.stringify(s.layout.slice(beforeAll).map((e) => e.op)),
+    );
+    await page.keyboard.press('Control+z');
+    await page.waitForTimeout(200);
+    check('one undo removes the Add All Outlines rows', (await state()).layout.length === beforeAll);
+
+    // Both: shape by shape — Circle pattern + outline, Line, Polygon outline
+    await page.getByRole('button', { name: 'Add from drawing' }).click();
+    await page.waitForTimeout(180);
+    await page.locator('.modal .dialog-actions .add-all').click();
+    await page.waitForTimeout(220);
+    await choicePick('Both');
+    await page.waitForTimeout(300);
+    s = await state();
+    const cAll = s.items.find((i) => i.kind === 'circle').id;
+    const lAll = s.items.find((i) => i.kind === 'line').id;
+    const pAll = s.items.find((i) => i.kind === 'polygon').id;
+    check(
+      'Add All → Both adds each item’s pattern/fill then its outline before the next item (Circle Pattern, Circle Outline, Line, Polygon Outline)',
+      s.layout.length === beforeAll + 4 &&
+        JSON.stringify(s.layout.slice(beforeAll).map((e) => e.op)) === JSON.stringify(['pattern', 'outline', 'line', 'outline']) &&
+        s.layout
+          .slice(beforeAll)
+          .map((e) => e.itemId)
+          .join(',') === [cAll, cAll, lAll, pAll].join(',') &&
+        s.layout[beforeAll].passes === 1 &&
+        (await page.locator('.modal-backdrop').isHidden()),
+      JSON.stringify(s.layout.slice(beforeAll).map((e) => ({ op: e.op, item: e.itemId.slice(-6), passes: e.passes }))),
+    );
+    await page.keyboard.press('Control+z');
+    await page.waitForTimeout(200);
+    s = await state();
+    check('one undo removes everything Add All → Both added', s.layout.length === beforeAll, `${s.layout.length} vs ${beforeAll}`);
+    await tapWorld(266, 236); // keep a shape selected for the section checks that follow
+    await page.waitForTimeout(150);
+
+    // ---------- Shift-click range selection of layout job rows
+    const rowChecks = page.locator('.entry .check');
+    const tickedIds = () => page.evaluate(() => [...window.app.layoutSelection]);
+    const rowIds = (await state()).layout.map((e) => e.id);
+    await rowChecks.nth(0).click(); // plain click: tick row 0, it becomes the anchor
+    await page.waitForTimeout(180);
+    check(
+      'plain click on a job checkbox ticks just that row',
+      JSON.stringify(await tickedIds()) === JSON.stringify([rowIds[0]]),
+      JSON.stringify(await tickedIds()),
+    );
+    await page.keyboard.down('Shift');
+    await rowChecks.nth(2).click(); // Shift-click row 2 → rows 0..2 ticked
+    await page.keyboard.up('Shift');
+    await page.waitForTimeout(200);
+    let ticks = await tickedIds();
+    check(
+      'Shift-click a later job ticks every row from the last clicked one to it',
+      ticks.length === 3 &&
+        ticks.includes(rowIds[0]) &&
+        ticks.includes(rowIds[1]) &&
+        ticks.includes(rowIds[2]) &&
+        !ticks.includes(rowIds[3]) &&
+        /3 selected/.test(await page.locator('.batch-head').innerText()),
+      JSON.stringify(ticks),
+    );
+    await shot('14e-shift-range');
+    await page.keyboard.down('Shift');
+    await rowChecks.nth(3).click(); // extend to the end
+    await page.keyboard.up('Shift');
+    await page.waitForTimeout(200);
+    ticks = await tickedIds();
+    check('Shift-click further down extends the range to row 3 (all 4 ticked)', ticks.length === 4, JSON.stringify(ticks));
+    await page.keyboard.down('Shift');
+    await rowChecks.nth(1).click(); // Shift-click inside the range keeps everything ticked (never unticks)
+    await page.keyboard.up('Shift');
+    await page.waitForTimeout(200);
+    ticks = await tickedIds();
+    check('Shift-click inside the ticked range never unticks a row', ticks.length === 4, JSON.stringify(ticks));
+    await rowChecks.nth(2).click(); // plain click toggles row 2 off and makes it the new anchor
+    await page.waitForTimeout(200);
+    ticks = await tickedIds();
+    check(
+      'a plain click toggles that row off and moves the anchor there',
+      ticks.length === 3 &&
+        !ticks.includes(rowIds[2]) &&
+        ticks.includes(rowIds[0]) &&
+        ticks.includes(rowIds[1]) &&
+        ticks.includes(rowIds[3]),
+      JSON.stringify(ticks),
+    );
+    await page.keyboard.down('Shift');
+    await rowChecks.nth(0).click(); // range from the new anchor (row 2) up to row 0 → rows 0,1,2 added again
+    await page.keyboard.up('Shift');
+    await page.waitForTimeout(200);
+    ticks = await tickedIds();
+    check(
+      'Shift-click upwards ticks the range from the anchor up to the clicked row (existing ticks stay)',
+      ticks.length === 4 && rowIds.every((id) => ticks.includes(id)),
+      JSON.stringify(ticks),
+    );
+    await page.locator('.batch-head button[aria-label="Deselect all"]').click(); // None → also clears the anchor
+    await page.waitForTimeout(180);
+    check('deselecting all clears the ticks', (await tickedIds()).length === 0);
+    await page.keyboard.down('Shift');
+    await rowChecks.nth(1).click(); // no anchor left → Shift-click behaves like a plain toggle
+    await page.keyboard.up('Shift');
+    await page.waitForTimeout(200);
+    ticks = await tickedIds();
+    check('with no anchor (after None) Shift-click just ticks that one row', ticks.length === 1 && ticks[0] === rowIds[1], JSON.stringify(ticks));
+    await page.locator('.batch-head button[aria-label="Deselect all"]').click();
     await page.waitForTimeout(180);
 
     // leaving the section hides the layout ticks; the selected shape stays selected for Draw
@@ -1381,6 +1569,62 @@ const stages = {
     check('the text job estimates positive time inside the sheet', jobInfo.entries === 2 && jobInfo.seconds > 0 && !jobInfo.outside, JSON.stringify(jobInfo));
     await shot('27b-text-layout');
 
+    // ---------- Add All with text: chooser → Fills adds a Fill row; Both adds Fill + Outline; undo removes each
+    await page.getByRole('button', { name: 'Add from drawing' }).click();
+    await page.waitForTimeout(180);
+    await page.locator('.modal .dialog-actions .add-all').click();
+    await page.waitForTimeout(240);
+    const textChoiceTitles = await page.locator('.modal .menurow b').allTextContents();
+    check(
+      'Add All opens the chooser from the text dialog too',
+      textChoiceTitles.join(',') === 'Fills (patterns),Outlines,Both',
+      textChoiceTitles.join(','),
+    );
+    await page.locator('.modal .menurow').filter({ has: page.locator('b', { hasText: /^Fills \(patterns\)$/ }) }).click();
+    await page.waitForTimeout(280);
+    s = await state();
+    check(
+      'Add All → Fills adds one Fill row for the fillable text and closes the dialog',
+      s.layout.length === 3 &&
+        s.layout[2].op === 'fill' &&
+        s.layout[2].itemId === s.items[0].id &&
+        (await page.locator('.modal-backdrop').isHidden()),
+      s.layout.map((e) => e.op).join('+'),
+    );
+    await page.keyboard.press('Control+z');
+    await page.waitForTimeout(200);
+    s = await state();
+    check(
+      'undo removes the Add All text row',
+      s.layout.length === 2 && s.layout[0].op === 'fill' && s.layout[1].op === 'outline',
+      s.layout.map((e) => e.op).join('+'),
+    );
+    // Both: Fill then Outline for the text, in one undoable batch
+    await page.getByRole('button', { name: 'Add from drawing' }).click();
+    await page.waitForTimeout(180);
+    await page.locator('.modal .dialog-actions .add-all').click();
+    await page.waitForTimeout(240);
+    await page.locator('.modal .menurow').filter({ has: page.locator('b', { hasText: /^Both$/ }) }).click();
+    await page.waitForTimeout(280);
+    s = await state();
+    check(
+      'Add All → Both adds Fill then Outline for the text',
+      s.layout.length === 4 &&
+        s.layout[2].op === 'fill' &&
+        s.layout[3].op === 'outline' &&
+        s.layout[2].itemId === s.items[0].id &&
+        s.layout[3].itemId === s.items[0].id,
+      s.layout.map((e) => e.op).join('+'),
+    );
+    await page.keyboard.press('Control+z');
+    await page.waitForTimeout(200);
+    s = await state();
+    check(
+      'one undo removes both Add All → Both text rows',
+      s.layout.length === 2 && s.layout[0].op === 'fill' && s.layout[1].op === 'outline',
+      s.layout.map((e) => e.op).join('+'),
+    );
+
     // ---------- laser sheet: only the job, drawn from the hatch & outline segments
     await page.locator('#tabs button[data-section="laser"]').click();
     await page.waitForTimeout(350);
@@ -1475,6 +1719,957 @@ const stages = {
     );
     await page.keyboard.press('Escape');
     await page.waitForTimeout(100);
+  },
+
+  async multi() {
+    await fresh();
+    const bboxOf = (it) => {
+      const xs = it.points.map((p) => p[0]);
+      const ys = it.points.map((p) => p[1]);
+      return { minX: Math.min(...xs), minY: Math.min(...ys), maxX: Math.max(...xs), maxY: Math.max(...ys) };
+    };
+    const rectOf = (s, kind) => bboxOf(s.items.find((i) => i.kind === kind));
+    const resetExample = async () => {
+      await page.keyboard.press('Escape');
+      await tapWorld(5, 5);
+      await page.waitForTimeout(180);
+      await page.getByRole('button', { name: 'Load an example' }).click();
+      await page.waitForTimeout(340);
+    };
+
+    // ---------- 1) field-focus bug: type W on the polygon, then click the circle without leaving the field
+    await page.getByRole('button', { name: 'Load an example' }).click();
+    await page.waitForTimeout(350);
+    await tapWorld(85, 100);
+    await page.waitForTimeout(180);
+    let s = await state();
+    const polyId = s.items.find((i) => i.kind === 'polygon').id;
+    check('example loaded and the polygon is selected', s.selected === polyId && s.selection.length === 1);
+    const circleBefore = s.items.find((i) => i.kind === 'circle');
+    const wInput = page.locator('.gfield[data-geo="w"] input');
+    await wInput.fill('130'); // live edit; still focused, no Enter
+    await page.waitForTimeout(100);
+    await tapWorld(266, 236); // click the circle — field blurs / selection switches
+    await page.waitForTimeout(280);
+    s = await state();
+    const polyNow = s.items.find((i) => i.kind === 'polygon');
+    const circleNow = s.items.find((i) => i.kind === 'circle');
+    const pw = bboxOf(polyNow).maxX - bboxOf(polyNow).minX;
+    check(
+      'focus bug fixed: the typed width stays on the edited polygon and is not applied to the clicked circle',
+      Math.abs(pw - 130) < 0.05 &&
+        s.selected === circleNow.id &&
+        Math.abs(circleNow.points[0][0] - circleBefore.points[0][0]) < 0.001 &&
+        Math.abs(circleNow.points[0][1] - circleBefore.points[0][1]) < 0.001 &&
+        circleNow.radius === circleBefore.radius,
+      JSON.stringify({ pw, sel: s.selected, centre: circleNow.points[0], radius: circleNow.radius }),
+    );
+    check('the inspector now shows the circle (radius field), not the polygon', (await page.locator('.gfield[data-geo="r"]').count()) === 1);
+    await page.keyboard.press('Control+z');
+    await page.waitForTimeout(200);
+    s = await state();
+    const pwUndo = bboxOf(s.items.find((i) => i.kind === 'polygon'));
+    check('undo reverts the polygon width in one step', Math.abs(pwUndo.maxX - pwUndo.minX - 98) < 0.1, String(pwUndo.maxX - pwUndo.minX));
+
+    // ---------- 2) aspect-ratio lock between W and H
+    await resetExample();
+    await tapWorld(85, 100);
+    await page.waitForTimeout(180);
+    const lockBtn = page.locator('.geo-wh .lock-btn');
+    const wBox = await page.locator('.geo-wh .gfield[data-geo="w"]').boundingBox();
+    const lBox = await lockBtn.boundingBox();
+    const hBox = await page.locator('.geo-wh .gfield[data-geo="h"]').boundingBox();
+    check(
+      'lock button sits between W and H in the polygon inspector',
+      (await lockBtn.count()) === 1 &&
+        !!wBox &&
+        !!lBox &&
+        !!hBox &&
+        lBox.x >= wBox.x + wBox.width - 1 &&
+        lBox.x + lBox.width <= hBox.x + 1 &&
+        Math.abs(lBox.y + lBox.height / 2 - (hBox.y + hBox.height / 2)) < 8,
+      JSON.stringify({ w: wBox, lock: lBox, h: hBox }),
+    );
+    const alignOf = async () => {
+      const box = async (f) => (await page.locator(`.geo .gfield[data-geo="${f}"]`).boundingBox()) ?? null;
+      const inputBox = async (f) => (await page.locator(`.geo .gfield[data-geo="${f}"] input.num`).boundingBox()) ?? null;
+      const labelBox = async (f) => (await page.locator(`.geo .gfield[data-geo="${f}"] .gflabel`).boundingBox()) ?? null;
+      return {
+        x: await box('x'),
+        y: await box('y'),
+        w: await box('w'),
+        h: await box('h'),
+        xi: await inputBox('x'),
+        yi: await inputBox('y'),
+        wi: await inputBox('w'),
+        hi: await inputBox('h'),
+        xl: await labelBox('x'),
+        yl: await labelBox('y'),
+        wl: await labelBox('w'),
+        hl: await labelBox('h'),
+      };
+    };
+    const aligned = (a) => {
+      const near = (p, q) => !!p && !!q && Math.abs(p.x - q.x) < 0.6 && Math.abs(p.width - q.width) < 0.6;
+      return (
+        near(a.x, a.w) &&
+        near(a.y, a.h) &&
+        near(a.xi, a.wi) &&
+        near(a.yi, a.hi) &&
+        near(a.xl, a.wl) &&
+        near(a.yl, a.hl)
+      );
+    };
+    check(
+      'X/Y fields, labels and text inputs have the same column position and width as W/H',
+      aligned(await alignOf()),
+      JSON.stringify(await alignOf()),
+    );
+    await shot('31-lock-unlocked');
+    await lockBtn.click();
+    await page.waitForTimeout(160);
+    check(
+      'clicking the lock turns it on and remembers it',
+      (await page.evaluate(() => window.app.aspectLocked)) === true &&
+        (await page.evaluate(() => localStorage.getItem('loom.aspectLock.v1'))) === '1' &&
+        (await lockBtn.getAttribute('aria-pressed')) === 'true',
+    );
+    check(
+      'X/Y and W/H columns stay aligned while the lock is engaged',
+      aligned(await alignOf()),
+      JSON.stringify(await alignOf()),
+    );
+    await shot('31b-lock-locked');
+    const wIn = page.locator('.geo-wh .gfield[data-geo="w"] input');
+    const hIn = page.locator('.geo-wh .gfield[data-geo="h"] input');
+    await wIn.fill('196');
+    await wIn.press('Enter');
+    await page.waitForTimeout(200);
+    s = await state();
+    let pb = bboxOf(s.items.find((i) => i.kind === 'polygon'));
+    check(
+      'locked: changing W scales H by the same ratio (98×126 → 196×252)',
+      Math.abs(pb.maxX - pb.minX - 196) < 0.05 && Math.abs(pb.maxY - pb.minY - 252) < 0.05,
+      `${(pb.maxX - pb.minX).toFixed(2)} × ${(pb.maxY - pb.minY).toFixed(2)}`,
+    );
+    await hIn.fill('126');
+    await hIn.press('Enter');
+    await page.waitForTimeout(200);
+    s = await state();
+    pb = bboxOf(s.items.find((i) => i.kind === 'polygon'));
+    check(
+      'locked: changing H scales W back by the same ratio (196×252 → 98×126)',
+      Math.abs(pb.maxX - pb.minX - 98) < 0.05 && Math.abs(pb.maxY - pb.minY - 126) < 0.05,
+      `${(pb.maxX - pb.minX).toFixed(2)} × ${(pb.maxY - pb.minY).toFixed(2)}`,
+    );
+    await lockBtn.click();
+    await page.waitForTimeout(160);
+    await wIn.fill('120');
+    await wIn.press('Enter');
+    await page.waitForTimeout(200);
+    s = await state();
+    pb = bboxOf(s.items.find((i) => i.kind === 'polygon'));
+    check(
+      'unlocked: changing W leaves H alone',
+      Math.abs(pb.maxX - pb.minX - 120) < 0.05 && Math.abs(pb.maxY - pb.minY - 126) < 0.05,
+      `${(pb.maxX - pb.minX).toFixed(2)} × ${(pb.maxY - pb.minY).toFixed(2)}`,
+    );
+
+    // ---------- 3) multi-selection: Ctrl-click, Shift-click, Ctrl+A
+    await resetExample();
+    s = await state();
+    const cId = s.items.find((i) => i.kind === 'circle').id;
+    const pId = s.items.find((i) => i.kind === 'polygon').id;
+    await tapWorld(266, 236); // circle (centre; polygon is far away)
+    await page.waitForTimeout(180);
+    await page.keyboard.down('Control');
+    await tapWorld(85, 100); // polygon
+    await page.keyboard.up('Control');
+    await page.waitForTimeout(220);
+    s = await state();
+    check(
+      'Ctrl+click adds a second shape to the selection (primary = newly added)',
+      s.selection.length === 2 && s.selection.includes(cId) && s.selection.includes(pId) && s.selected === pId,
+      JSON.stringify(s.selection),
+    );
+    check(
+      'multi inspector shows the group controls instead of single-shape fields',
+      /2 shapes selected/.test(await page.locator('#panel').innerText()) &&
+        (await page.locator('.gfield[data-mgeo="w"]').count()) === 1 &&
+        (await page.locator('.gfield[data-geo="w"]').count()) === 0,
+    );
+    await shot('31c-multi-selected');
+    await page.keyboard.down('Shift');
+    await tapWorld(266, 236); // shift-click circle removes it again
+    await page.keyboard.up('Shift');
+    await page.waitForTimeout(200);
+    s = await state();
+    check(
+      'Shift+click on a selected member removes it from the selection',
+      s.selection.length === 1 && s.selection[0] === pId && s.selected === pId,
+      JSON.stringify(s.selection),
+    );
+    await page.keyboard.press('Control+a');
+    await page.waitForTimeout(200);
+    s = await state();
+    check('Ctrl+A selects all shapes', s.selection.length === 2 && s.selection.includes(cId) && s.selection.includes(pId));
+
+    // ---------- 4) group move (drag any member moves all selected shapes)
+    const beforeMove = await state();
+    await dragWorld(300, 250, 330, 280); // drag the circle by +30, +30 mm
+    await page.waitForTimeout(200);
+    s = await state();
+    const cM0 = beforeMove.items.find((i) => i.kind === 'circle').points[0];
+    const cM1 = s.items.find((i) => i.kind === 'circle').points[0];
+    const pM0 = beforeMove.items.find((i) => i.kind === 'polygon').points[0];
+    const pM1 = s.items.find((i) => i.kind === 'polygon').points[0];
+    const dc = [cM1[0] - cM0[0], cM1[1] - cM0[1]];
+    const dp = [pM1[0] - pM0[0], pM1[1] - pM0[1]];
+    check(
+      'dragging one selected member moves every selected shape by the same delta',
+      Math.abs(dc[0] - dp[0]) < 0.01 &&
+        Math.abs(dc[1] - dp[1]) < 0.01 &&
+        Math.abs(dc[0] - 30) < 1.1 &&
+        Math.abs(dc[1] - 30) < 1.1 &&
+        s.selection.length === 2,
+      JSON.stringify({ dc, dp }),
+    );
+    await shot('31d-multi-moved');
+
+    // ---------- 5) shared colour (+ single undo / redo)
+    await page.locator('.swatch[title="#3f7a5c"]').click();
+    await page.waitForTimeout(180);
+    s = await state();
+    check(
+      'clicking a colour swatch recolours every selected shape',
+      s.items.every((i) => i.color === '#3f7a5c'),
+      s.items.map((i) => i.color).join(','),
+    );
+    await page.keyboard.press('Control+z');
+    await page.waitForTimeout(160);
+    s = await state();
+    check(
+      'one undo restores both colours',
+      s.items.find((i) => i.kind === 'circle').color === '#cf5a1e' && s.items.find((i) => i.kind === 'polygon').color === '#2f5d8c',
+      s.items.map((i) => i.color).join(','),
+    );
+    await page.keyboard.press('Control+Shift+z');
+    await page.waitForTimeout(160);
+
+    // ---------- 6) group geometry fields: move and proportional resize
+    await resetExample();
+    await tapWorld(266, 236);
+    await page.keyboard.down('Control');
+    await tapWorld(85, 100);
+    await page.keyboard.up('Control');
+    await page.waitForTimeout(200);
+    const gb0 = await page.evaluate(() => window.app.selectionBBox());
+    const r0 = (await state()).items.find((i) => i.kind === 'circle').radius;
+    const gWIn = page.locator('.gfield[data-mgeo="w"] input');
+    const gXIn = page.locator('.gfield[data-mgeo="x"] input');
+    const gYIn = page.locator('.gfield[data-mgeo="y"] input');
+    check(
+      'group geometry shows the union box of the selection',
+      Math.abs(Number(await gWIn.inputValue()) - gb0.w) < 0.2 && Math.abs(Number(await gXIn.inputValue()) - gb0.minX) < 0.2 && Math.abs(Number(await gYIn.inputValue()) - gb0.minY) < 0.2,
+      `${await gXIn.inputValue()},${await gYIn.inputValue()} ${await gWIn.inputValue()}`,
+    );
+    await gXIn.fill(String(gb0.minX + 20));
+    await gXIn.press('Enter');
+    await page.waitForTimeout(200);
+    let gb1 = await page.evaluate(() => window.app.selectionBBox());
+    check('group X moves the whole selection by the delta', Math.abs(gb1.minX - (gb0.minX + 20)) < 0.2 && Math.abs(gb1.w - gb0.w) < 0.05, `${gb1.minX} vs ${gb0.minX + 20}`);
+    await gYIn.fill(String(gb1.minY + 15));
+    await gYIn.press('Enter');
+    await page.waitForTimeout(200);
+    gb1 = await page.evaluate(() => window.app.selectionBBox());
+    check('group Y moves the whole selection vertically', Math.abs(gb1.minY - (gb0.minY + 15)) < 0.2, `${gb1.minY} vs ${gb0.minY + 15}`);
+    await gWIn.fill(String(gb1.w * 1.5));
+    await gWIn.press('Enter');
+    await page.waitForTimeout(220);
+    const gb2 = await page.evaluate(() => window.app.selectionBBox());
+    s = await state();
+    const r2 = s.items.find((i) => i.kind === 'circle').radius;
+    const p2 = bboxOf(s.items.find((i) => i.kind === 'polygon'));
+    const pw2 = p2.maxX - p2.minX;
+    check(
+      'group W scales every selected shape evenly around the bottom-left corner',
+      Math.abs(gb2.w - gb1.w * 1.5) < 0.3 &&
+        Math.abs(gb2.h - gb1.h * 1.5) < 0.3 &&
+        Math.abs(gb2.minX - gb1.minX) < 0.05 &&
+        Math.abs(gb2.minY - gb1.minY) < 0.05 &&
+        Math.abs(r2 - r0 * 1.5) < 0.1 &&
+        Math.abs(pw2 - 98 * 1.5) < 0.3,
+      JSON.stringify({ w: gb2.w, h: gb2.h, r2, pw2 }),
+    );
+    await page.keyboard.press('Control+z');
+    await page.waitForTimeout(200);
+    const gbUndo = await page.evaluate(() => window.app.selectionBBox());
+    check('one undo reverts the group resize', Math.abs(gbUndo.w - gb1.w) < 0.2, `${gbUndo.w} vs ${gb1.w}`);
+
+    // ---------- 7) group rotate via the knob, group resize via a corner
+    s = await state();
+    const gbR = await page.evaluate(() => window.app.selectionBBox());
+    const viewScale = await page.evaluate(() => window.app.view.scale);
+    const piv = { x: gbR.cx, y: gbR.cy };
+    const knobPos = await worldPos(gbR.cx, gbR.maxY + 36 / viewScale);
+    const centrePos = await worldPos(gbR.cx, gbR.cy);
+    const rotTarget = { x: centrePos.x + (centrePos.y - knobPos.y), y: centrePos.y };
+    const polyBeforeRot = s.items.find((i) => i.kind === 'polygon').points;
+    const circleBeforeRot = s.items.find((i) => i.kind === 'circle').points[0];
+    await dragScreen(knobPos, rotTarget, 18);
+    await page.waitForTimeout(220);
+    s = await state();
+    const polyAfterRot = s.items.find((i) => i.kind === 'polygon').points;
+    const circleAfterRot = s.items.find((i) => i.kind === 'circle').points[0];
+    const rot90 = (p) => [piv.x + (p[1] - piv.y), piv.y - (p[0] - piv.x)]; // -90° about pivot (y-up)
+    const e0 = rot90(polyBeforeRot[0]);
+    const ec = rot90(circleBeforeRot);
+    check(
+      'dragging the group rotate knob turns every selected shape around the group centre (-90°)',
+      Math.abs(polyAfterRot[0][0] - e0[0]) < 0.4 &&
+        Math.abs(polyAfterRot[0][1] - e0[1]) < 0.4 &&
+        Math.abs(circleAfterRot[0] - ec[0]) < 0.4 &&
+        Math.abs(circleAfterRot[1] - ec[1]) < 0.4 &&
+        Math.abs(s.items.find((i) => i.kind === 'polygon').rotation + 90) < 0.1,
+      JSON.stringify({ got: polyAfterRot[0], exp: e0, circle: circleAfterRot }),
+    );
+    await shot('31e-multi-rotated');
+    s = await state();
+    const gbS = await page.evaluate(() => window.app.selectionBBox());
+    const se = await worldPos(gbS.maxX, gbS.minY);
+    const anchor = { x: gbS.minX, y: gbS.maxY };
+    const targetWorld = { x: anchor.x + (gbS.maxX - anchor.x) * 1.3, y: anchor.y + (gbS.minY - anchor.y) * 1.3 };
+    const seTarget = await worldPos(targetWorld.x, targetWorld.y);
+    const rBeforeS = s.items.find((i) => i.kind === 'circle').radius;
+    await dragScreen(se, seTarget, 18);
+    await page.waitForTimeout(220);
+    s = await state();
+    const gbA = await page.evaluate(() => window.app.selectionBBox());
+    const rAfterS = s.items.find((i) => i.kind === 'circle').radius;
+    check(
+      'dragging a group corner handle resizes every selected shape evenly (×1.3)',
+      Math.abs(gbA.w - gbS.w * 1.3) < 0.5 &&
+        Math.abs(gbA.h - gbS.h * 1.3) < 0.5 &&
+        Math.abs(gbA.minX - anchor.x) < 0.1 &&
+        Math.abs(gbA.maxY - anchor.y) < 0.1 &&
+        Math.abs(rAfterS - rBeforeS * 1.3) < 0.15,
+      JSON.stringify({ w: gbA.w, h: gbA.h, rAfterS }),
+    );
+
+    // ---------- 8) group copy / paste / cut / duplicate
+    await resetExample();
+    await page.keyboard.press('Control+a');
+    await page.waitForTimeout(180);
+    await page.keyboard.press('Control+d');
+    await page.waitForTimeout(220);
+    s = await state();
+    check(
+      'Ctrl+D duplicates all selected shapes (new copies selected)',
+      s.items.length === 4 && s.selection.length === 2 && s.selection.every((id) => id !== cId && id !== pId) && s.selected === s.selection[s.selection.length - 1],
+      JSON.stringify(s.selection),
+    );
+    check(
+      'duplicates are named Circle 2 / Polygon 2 and offset +10, −10 mm',
+      s.items.find((i) => i.kind === 'circle' && i.id !== cId).points[0][0] === 276 &&
+        s.items.find((i) => i.kind === 'circle' && i.id !== cId).points[0][1] === 226 &&
+        s.items.find((i) => i.kind === 'polygon' && i.id !== pId).name === 'Polygon 2',
+      s.items.map((i) => i.name).join(','),
+    );
+    await page.keyboard.press('Control+z');
+    await page.waitForTimeout(200);
+    s = await state();
+    check('one undo removes both duplicates', s.items.length === 2);
+    await page.keyboard.press('Control+a');
+    await page.waitForTimeout(120);
+    await page.keyboard.press('Control+c');
+    await page.waitForTimeout(120);
+    check('Ctrl+C copies both shapes to the clipboard', (await page.evaluate(() => window.app.clipboard?.length)) === 2);
+    await page.keyboard.press('Control+v');
+    await page.waitForTimeout(220);
+    s = await state();
+    check(
+      'Ctrl+V pastes both shapes (new copies selected, offset +10, −10)',
+      s.items.length === 4 &&
+        s.selection.length === 2 &&
+        s.selection.every((id) => id !== cId && id !== pId) &&
+        s.items.find((i) => i.kind === 'circle' && i.id !== cId).points[0][0] === 276,
+      JSON.stringify({ n: s.items.length, sel: s.selection }),
+    );
+    await page.keyboard.press('Control+z');
+    await page.waitForTimeout(200);
+    s = await state();
+    check('one undo removes both pasted shapes', s.items.length === 2, String(s.items.length));
+    await page.keyboard.press('Control+a');
+    await page.waitForTimeout(100);
+    await page.keyboard.press('Control+x');
+    await page.waitForTimeout(220);
+    s = await state();
+    check('Ctrl+X cuts every selected shape', s.items.length === 0 && s.selection.length === 0);
+    check('cut leaves both shapes on the clipboard', (await page.evaluate(() => window.app.clipboard?.length)) === 2);
+    await page.keyboard.press('Control+v');
+    await page.waitForTimeout(240);
+    s = await state();
+    check(
+      'pasting after a cut restores both shapes as new selected copies',
+      s.items.length === 2 && s.selection.length === 2 && s.items.every((i) => i.kind === 'circle' || i.kind === 'polygon'),
+      JSON.stringify({ n: s.items.length, sel: s.selection }),
+    );
+
+    // ---------- 9) z-order: send to back / bring to front (single & multi, relative order kept)
+    await resetExample();
+    s = await state();
+    check('example order starts circle, polygon', s.items[0].id === cId && s.items[1].id === pId, s.items.map((i) => i.name).join(','));
+    await tapWorld(320, 320); // circle only (near its top)
+    await page.waitForTimeout(160);
+    await page.getByRole('button', { name: 'To front', exact: true }).click();
+    await page.waitForTimeout(180);
+    s = await state();
+    check('single shape: To front moves the circle above the polygon', s.items[0].id === pId && s.items[1].id === cId, s.items.map((i) => i.name).join(','));
+    await page.getByRole('button', { name: 'To back', exact: true }).click();
+    await page.waitForTimeout(180);
+    s = await state();
+    check('single shape: To back sends the circle underneath again', s.items[0].id === cId && s.items[1].id === pId, s.items.map((i) => i.name).join(','));
+    // duplicate the circle to get a third shape: [c1, c2, p]
+    await page.keyboard.press('Control+d');
+    await page.waitForTimeout(220);
+    s = await state();
+    const c2Id = s.selection[0];
+    check('duplicate adds Circle 2 right above Circle 1', s.items.length === 3 && s.items[0].id === cId && s.items[1].id === c2Id && s.items[2].id === pId, s.items.map((i) => i.name).join(','));
+    // select c1 + polygon (Ctrl-click): doc order [c1, p]. (190,312) is inside Circle 1 but clear of Circle 2.
+    await tapWorld(190, 312);
+    await page.waitForTimeout(140);
+    await page.keyboard.down('Control');
+    await tapWorld(85, 100);
+    await page.keyboard.up('Control');
+    await page.waitForTimeout(160);
+    await page.getByRole('button', { name: 'To back', exact: true }).click();
+    await page.waitForTimeout(180);
+    s = await state();
+    check(
+      'multi To back keeps relative order and puts both below the rest',
+      s.items.map((i) => i.id).join(',') === [cId, pId, c2Id].join(','),
+      s.items.map((i) => i.name).join(','),
+    );
+    await page.getByRole('button', { name: 'To front', exact: true }).click();
+    await page.waitForTimeout(180);
+    s = await state();
+    check(
+      'multi To front keeps relative order and puts both above the rest',
+      s.items.map((i) => i.id).join(',') === [c2Id, cId, pId].join(','),
+      s.items.map((i) => i.name).join(','),
+    );
+    await shot('31f-multi-z-order');
+
+    // ---------- 10) keyboard nudge + tap-collapse + Escape + click empty
+    await resetExample();
+    await page.keyboard.press('Control+a');
+    await page.waitForTimeout(150);
+    let beforeK = await state();
+    await page.keyboard.press('ArrowRight');
+    await page.waitForTimeout(160);
+    s = await state();
+    check(
+      'ArrowRight nudges every selected shape by 1 mm',
+      Math.abs(s.items.find((i) => i.kind === 'circle').points[0][0] - beforeK.items.find((i) => i.kind === 'circle').points[0][0] - 1) < 0.001 &&
+        Math.abs(s.items.find((i) => i.kind === 'polygon').points[0][0] - beforeK.items.find((i) => i.kind === 'polygon').points[0][0] - 1) < 0.001,
+    );
+    await tapWorld(85, 100); // click a member without dragging → collapse to it
+    await page.waitForTimeout(200);
+    s = await state();
+    check(
+      'clicking one member of a multi-selection (no drag) collapses to that shape',
+      s.selection.length === 1 && s.selected === pId && (await page.locator('.gfield[data-geo="w"]').count()) === 1,
+      JSON.stringify(s.selection),
+    );
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(160);
+    s = await state();
+    check('Escape clears the selection', s.selection.length === 0 && s.selected === null);
+    await tapWorld(5, 5);
+    await page.waitForTimeout(150);
+
+    // ---------- 11) touch long-press adds a shape to the selection
+    await resetExample();
+    await tapWorld(266, 236); // select circle (normal mouse click)
+    await page.waitForTimeout(160);
+    s = await state();
+    check('circle selected before the long-press test', s.selection.length === 1 && s.selected === cId);
+    const lp = await worldPos(85, 100);
+    await page.evaluate(({ x, y }) => {
+      const c = document.getElementById('view');
+      const base = { pointerId: 51, pointerType: 'touch', clientX: x, clientY: y, bubbles: true, cancelable: true, isPrimary: true, button: 0 };
+      c.dispatchEvent(new PointerEvent('pointerdown', { ...base, buttons: 1 }));
+    }, lp);
+    await page.waitForTimeout(620);
+    await page.evaluate(({ x, y }) => {
+      const c = document.getElementById('view');
+      const base = { pointerId: 51, pointerType: 'touch', clientX: x, clientY: y, bubbles: true, cancelable: true, isPrimary: true, button: 0 };
+      c.dispatchEvent(new PointerEvent('pointerup', { ...base, buttons: 0 }));
+    }, lp);
+    await page.waitForTimeout(220);
+    s = await state();
+    check(
+      'touch press-and-hold (long-press) adds the polygon to the circle selection',
+      s.selection.length === 2 && s.selection.includes(cId) && s.selection.includes(pId) && s.selected === pId,
+      JSON.stringify(s.selection),
+    );
+    // long-press the same shape again removes it
+    await page.evaluate(({ x, y }) => {
+      const c = document.getElementById('view');
+      const base = { pointerId: 52, pointerType: 'touch', clientX: x, clientY: y, bubbles: true, cancelable: true, isPrimary: true, button: 0 };
+      c.dispatchEvent(new PointerEvent('pointerdown', { ...base, buttons: 1 }));
+    }, lp);
+    await page.waitForTimeout(620);
+    await page.evaluate(({ x, y }) => {
+      const c = document.getElementById('view');
+      const base = { pointerId: 52, pointerType: 'touch', clientX: x, clientY: y, bubbles: true, cancelable: true, isPrimary: true, button: 0 };
+      c.dispatchEvent(new PointerEvent('pointerup', { ...base, buttons: 0 }));
+    }, lp);
+    await page.waitForTimeout(220);
+    s = await state();
+    check(
+      'long-press on a selected shape removes it from the selection',
+      s.selection.length === 1 && s.selection[0] === cId,
+      JSON.stringify(s.selection),
+    );
+    await shot('31g-multi-longpress-result');
+    // click empty sheet clears the selection
+    await tapWorld(5, 5);
+    await page.waitForTimeout(180);
+    s = await state();
+    check('tapping empty sheet clears the multi-selection', s.selection.length === 0 && s.selected === null);
+
+    // ---------- 12) Ctrl/⌘-drag selection box on the Draw sheet: selects everything the box touches
+    await resetExample();
+    s = await state();
+    const exCircle = s.items.find((i) => i.kind === 'circle');
+    const exPoly = s.items.find((i) => i.kind === 'polygon');
+    check('selection-box test starts with nothing selected', s.selection.length === 0);
+
+    // a) box dragged with Ctrl from empty sheet across both shapes
+    const m0 = await worldPos(20, 360);
+    const m1 = await worldPos(390, 30);
+    await page.mouse.move(m0.x, m0.y);
+    await page.keyboard.down('Control');
+    await page.mouse.down();
+    await page.mouse.move(m0.x + 24, m0.y + 24, { steps: 4 });
+    await page.mouse.move(m1.x, m1.y, { steps: 10 });
+    await page.waitForTimeout(180);
+    const mid = await state();
+    const midCircle = mid.items.find((i) => i.kind === 'circle');
+    const midPoly = mid.items.find((i) => i.kind === 'polygon');
+    check(
+      'holding Ctrl and dragging draws a selection box without moving or selecting anything yet',
+      mid.selection.length === 0 &&
+        mid.selected === null &&
+        JSON.stringify(midCircle.points) === JSON.stringify(exCircle.points) &&
+        JSON.stringify(midPoly.points) === JSON.stringify(exPoly.points),
+      JSON.stringify({ sel: mid.selection, c: midCircle.points[0] }),
+    );
+    await shot('31h-marquee-dragging');
+    await page.mouse.up();
+    await page.keyboard.up('Control');
+    await page.waitForTimeout(240);
+    s = await state();
+    check(
+      'releasing the Ctrl-drag box selects every shape it touches (primary = last touched)',
+      s.selection.length === 2 &&
+        s.selection.includes(exCircle.id) &&
+        s.selection.includes(exPoly.id) &&
+        s.selected === exPoly.id,
+      JSON.stringify({ sel: s.selection, primary: s.selected }),
+    );
+    check(
+      'the inspector switches to the multi-shape panel after the box release',
+      /2 shapes selected/.test(await page.locator('#panel').innerText()) &&
+        (await page.locator('.gfield[data-mgeo="w"]').count()) === 1,
+    );
+    await shot('31i-marquee-selected');
+
+    // b) additive: Ctrl-drag a box crossing only part of the polygon adds it to the existing circle selection
+    await resetExample();
+    await page.keyboard.down('Shift');
+    await tapWorld(266, 236); // Shift-tap on the circle still toggles just that shape
+    await page.keyboard.up('Shift');
+    await page.waitForTimeout(200);
+    s = await state();
+    const exCircle2 = s.items.find((i) => i.kind === 'circle');
+    const exPoly2 = s.items.find((i) => i.kind === 'polygon');
+    check(
+      'Shift-tap still toggles a single shape',
+      s.selection.length === 1 && s.selection[0] === exCircle2.id,
+      JSON.stringify(s.selection),
+    );
+    const b0 = await worldPos(30, 100); // empty canvas, left of the polygon
+    const b1 = await worldPos(60, 60); // inside the polygon, far from the circle
+    await page.mouse.move(b0.x, b0.y);
+    await page.keyboard.down('Control');
+    await page.mouse.down();
+    await page.mouse.move(b0.x - 12, b0.y + 6, { steps: 2 });
+    await page.mouse.move(b1.x, b1.y, { steps: 10 });
+    await page.waitForTimeout(160);
+    await shot('31j-marquee-edge-touch');
+    await page.mouse.up();
+    await page.keyboard.up('Control');
+    await page.waitForTimeout(240);
+    s = await state();
+    check(
+      'a box crossing only the polygon edge adds the polygon to the existing circle selection',
+      s.selection.length === 2 &&
+        s.selection.includes(exCircle2.id) &&
+        s.selection.includes(exPoly2.id) &&
+        s.selected === exPoly2.id,
+      JSON.stringify({ sel: s.selection, primary: s.selected }),
+    );
+
+    // c) the circle is tested exactly, not by its bounding box: the empty corner of the circle's bbox selects nothing
+    await resetExample();
+    const c0 = await worldPos(372, 340);
+    const c1 = await worldPos(396, 362);
+    await page.mouse.move(c0.x, c0.y);
+    await page.keyboard.down('Control');
+    await page.mouse.down();
+    await page.mouse.move(c1.x, c1.y, { steps: 8 });
+    await page.waitForTimeout(160);
+    await shot('31k-marquee-bbox-corner');
+    await page.mouse.up();
+    await page.keyboard.up('Control');
+    await page.waitForTimeout(200);
+    s = await state();
+    check(
+      'a box inside the circle’s bounding-box corner but clear of the circle selects nothing',
+      s.selection.length === 0 && s.selected === null,
+      JSON.stringify(s.selection),
+    );
+
+    // d) Ctrl-drag starting on a shape draws a box (no move, no deselect)
+    await resetExample();
+    s = await state();
+    const dCircle = s.items.find((i) => i.kind === 'circle');
+    const dPoly = s.items.find((i) => i.kind === 'polygon');
+    const d0 = await worldPos(266, 236); // centre of the circle
+    const d1 = await worldPos(20, 30);
+    await page.mouse.move(d0.x, d0.y);
+    await page.keyboard.down('Control');
+    await page.mouse.down();
+    await page.mouse.move(d1.x, d1.y, { steps: 10 });
+    await page.mouse.up();
+    await page.keyboard.up('Control');
+    await page.waitForTimeout(240);
+    s = await state();
+    const dCircle2 = s.items.find((i) => i.kind === 'circle');
+    const dPoly2 = s.items.find((i) => i.kind === 'polygon');
+    check(
+      'Ctrl-drag starting on a shape selects every shape the box touches and moves nothing',
+      s.selection.length === 2 &&
+        s.selection.includes(dCircle.id) &&
+        s.selection.includes(dPoly.id) &&
+        JSON.stringify(dCircle2.points) === JSON.stringify(dCircle.points) &&
+        JSON.stringify(dPoly2.points) === JSON.stringify(dPoly.points),
+      JSON.stringify({ sel: s.selection, c: dCircle2.points[0] }),
+    );
+
+    // e) Shift is no longer the box key: Shift-drag on empty sheet pans the view and selects nothing
+    await resetExample();
+    const viewBefore = await page.evaluate(() => ({ tx: window.app.view.tx, ty: window.app.view.ty }));
+    const pan0 = await worldPos(20, 360);
+    const pan1 = await worldPos(120, 300);
+    await page.mouse.move(pan0.x, pan0.y);
+    await page.keyboard.down('Shift');
+    await page.mouse.down();
+    await page.mouse.move(pan0.x + 20, pan0.y + 10, { steps: 3 });
+    await page.mouse.move(pan1.x, pan1.y, { steps: 8 });
+    await page.mouse.up();
+    await page.keyboard.up('Shift');
+    await page.waitForTimeout(220);
+    s = await state();
+    const viewAfter = await page.evaluate(() => ({ tx: window.app.view.tx, ty: window.app.view.ty }));
+    check(
+      'Shift-drag on empty sheet pans the view and no longer selects anything',
+      s.selection.length === 0 && s.selected === null && (viewAfter.tx !== viewBefore.tx || viewAfter.ty !== viewBefore.ty),
+      JSON.stringify({ sel: s.selection, viewBefore, viewAfter }),
+    );
+
+    // ---------- 13) multi-selection Name: same name + 1…x in drawing order
+    await resetExample();
+    await page.keyboard.press('Control+a');
+    await page.waitForTimeout(220);
+    s = await state();
+    const exC3 = s.items.find((i) => i.kind === 'circle');
+    const exP3 = s.items.find((i) => i.kind === 'polygon');
+    const mName = page.locator('input[data-mname]');
+    check(
+      'multi inspector has a Name field (empty until the selection shares a base name)',
+      (await mName.count()) === 1 && (await mName.inputValue()) === '',
+      await mName.inputValue().catch(() => 'missing'),
+    );
+    await mName.fill('Star');
+    await page.waitForTimeout(180);
+    s = await state();
+    check(
+      'typing a name renames every selected shape "<name> 1" … "<name> x" in drawing order',
+      s.items.find((i) => i.id === exC3.id).name === 'Star 1' && s.items.find((i) => i.id === exP3.id).name === 'Star 2',
+      s.items.map((i) => i.name).join(', '),
+    );
+    check('renaming keeps the whole selection', s.selection.length === 2 && s.selected === exP3.id);
+    await mName.blur(); // blur → change → commits the edit and refreshes the panel
+    await page.waitForTimeout(220);
+    check('after commit the Name field shows the shared base name "Star"', (await page.locator('input[data-mname]').inputValue()) === 'Star');
+    await shot('31l-multi-named');
+    // retype via the field: switching the base renumbers 1..x again
+    const mName2 = page.locator('input[data-mname]');
+    await mName2.fill('Rose');
+    await mName2.blur();
+    await page.waitForTimeout(220);
+    s = await state();
+    check(
+      'changing the base renumbers the selection from 1 (Rose 1, Rose 2)',
+      s.items.find((i) => i.id === exC3.id).name === 'Rose 1' && s.items.find((i) => i.id === exP3.id).name === 'Rose 2',
+      s.items.map((i) => i.name).join(', '),
+    );
+    await page.keyboard.press('Control+z');
+    await page.waitForTimeout(220);
+    s = await state();
+    check(
+      'one undo restores the previous names (Star 1, Star 2)',
+      s.items.find((i) => i.id === exC3.id).name === 'Star 1' && s.items.find((i) => i.id === exP3.id).name === 'Star 2',
+      s.items.map((i) => i.name).join(', '),
+    );
+    check('the Name field follows the undo (Star)', (await page.locator('input[data-mname]').inputValue()) === 'Star');
+    // a blank field is ignored: clearing and blurring never numbers nameless shapes
+    await page.locator('input[data-mname]').fill('');
+    await page.locator('input[data-mname]').blur();
+    await page.waitForTimeout(200);
+    s = await state();
+    check(
+      'clearing the multi Name field leaves the names untouched and restores the base in the field',
+      s.items.find((i) => i.id === exC3.id).name === 'Star 1' &&
+        s.items.find((i) => i.id === exP3.id).name === 'Star 2' &&
+        (await page.locator('input[data-mname]').inputValue()) === 'Star',
+      s.items.map((i) => i.name).join(', '),
+    );
+    // after collapsing to one shape the single-shape inspector shows its numbered name
+    await tapWorld(266, 236);
+    await page.waitForTimeout(180);
+    check(
+      'single-shape inspector shows the numbered name after collapse',
+      (await page.locator('.field input[aria-label="Name"]').inputValue()) === 'Star 1',
+      await page.locator('.field input[aria-label="Name"]').inputValue().catch(() => 'missing'),
+    );
+    await page.evaluate(() => (document.activeElement instanceof HTMLElement ? document.activeElement.blur() : null));
+
+    // ---------- 14) polygon nodes: double-click / double-tap an edge, or the Add node button
+    await resetExample();
+    await tapWorld(85, 100); // select the polygon (4 nodes)
+    await page.waitForTimeout(220);
+    s = await state();
+    const nodePoly = s.items.find((i) => i.kind === 'polygon');
+    check('example polygon starts with 4 nodes', nodePoly.n === 4 && s.selected === nodePoly.id, String(nodePoly.n));
+    // double-click the middle of the bottom edge (42,52)→(140,44): midpoint (91,48)
+    await page.waitForTimeout(520); // the selection tap must not pair with the double-click
+    const edgeMid = await worldPos(91, 48);
+    await page.mouse.dblclick(edgeMid.x, edgeMid.y);
+    await page.waitForTimeout(300);
+    s = await state();
+    let np = s.items.find((i) => i.kind === 'polygon');
+    let nv = await page.evaluate(() => window.app.vertexSel);
+    check(
+      'double-clicking an edge inserts a node at the clicked point, in place along the outline',
+      np.n === 5 &&
+        np.points[0][0] === 42 &&
+        np.points[0][1] === 52 &&
+        Math.abs(np.points[1][0] - 91) < 0.6 &&
+        Math.abs(np.points[1][1] - 48) < 0.6 &&
+        np.points[2][0] === 140 &&
+        np.points[2][1] === 44,
+      JSON.stringify(np.points),
+    );
+    check(
+      'the new node becomes the selected vertex and its segment pill is visible',
+      !!nv && nv.index === 1 && (await page.locator('#pill').isVisible()),
+      JSON.stringify(nv),
+    );
+    await shot('31m-node-added-dblclick');
+    await page.evaluate(() => (document.activeElement instanceof HTMLElement ? document.activeElement.blur() : null));
+    await page.keyboard.press('Control+z');
+    await page.waitForTimeout(240);
+    s = await state();
+    np = s.items.find((i) => i.kind === 'polygon');
+    check('one undo removes the added node', np.n === 4, String(np.n));
+
+    // double-clicking inside the polygon, away from every edge, adds nothing
+    await tapWorld(85, 100);
+    await page.waitForTimeout(540);
+    const inner = await worldPos(85, 100);
+    await page.mouse.dblclick(inner.x, inner.y);
+    await page.waitForTimeout(260);
+    s = await state();
+    np = s.items.find((i) => i.kind === 'polygon');
+    check('double-clicking inside the polygon away from its edges does not add a node', np.n === 4, String(np.n));
+
+    // "Add node" button: midpoint of the longest edge (52,170)→(42,52) → (47,111), appended as node 5
+    await tapWorld(85, 100);
+    await page.waitForTimeout(220);
+    const addNodeBtn = page.locator('button[data-addnode]');
+    check(
+      'polygon inspector offers an Add node button',
+      (await addNodeBtn.count()) === 1 && (await addNodeBtn.innerText()).includes('Add node'),
+    );
+    await page.waitForTimeout(520);
+    await shot('31n-add-node-button');
+    await addNodeBtn.click();
+    await page.waitForTimeout(280);
+    await page.evaluate(() => (document.activeElement instanceof HTMLElement ? document.activeElement.blur() : null));
+    s = await state();
+    np = s.items.find((i) => i.kind === 'polygon');
+    nv = await page.evaluate(() => window.app.vertexSel);
+    check(
+      'Add node inserts a node at the middle of the longest edge (52,170)→(42,52) → (47,111)',
+      np.n === 5 &&
+        Math.abs(np.points[4][0] - 47) < 0.3 &&
+        Math.abs(np.points[4][1] - 111) < 0.3 &&
+        !!nv &&
+        nv.index === 4,
+      JSON.stringify({ pts: np.points, nv }),
+    );
+    await shot('31o-node-added-button');
+    await page.keyboard.press('Control+z');
+    await page.waitForTimeout(240);
+    s = await state();
+    np = s.items.find((i) => i.kind === 'polygon');
+    check('one undo removes the button-added node', np.n === 4, String(np.n));
+
+    // a circle has no Add node button
+    await tapWorld(266, 236);
+    await page.waitForTimeout(200);
+    check('Add node is only offered for polygons (not circles)', (await page.locator('button[data-addnode]').count()) === 0);
+
+    // touch: double-tap on an edge adds a node too (synthetic touch pointer events)
+    await resetExample();
+    await tapWorld(85, 100); // select the polygon with the mouse first
+    await page.waitForTimeout(560);
+    const tp = await worldPos(91, 48);
+    const touchTap = async (id) => {
+      await page.evaluate(
+        ({ x, y, id }) => {
+          const c = document.getElementById('view');
+          const base = { pointerId: id, pointerType: 'touch', clientX: x, clientY: y, bubbles: true, cancelable: true, isPrimary: true, button: 0 };
+          c.dispatchEvent(new PointerEvent('pointerdown', { ...base, buttons: 1 }));
+          c.dispatchEvent(new PointerEvent('pointerup', { ...base, buttons: 0 }));
+        },
+        { x: tp.x, y: tp.y, id },
+      );
+    };
+    await touchTap(61);
+    await page.waitForTimeout(90);
+    await touchTap(62);
+    await page.waitForTimeout(300);
+    s = await state();
+    np = s.items.find((i) => i.kind === 'polygon');
+    check(
+      'touch double-tap on an edge adds a node there too',
+      np.n === 5 && Math.abs(np.points[1][0] - 91) < 0.6 && Math.abs(np.points[1][1] - 48) < 0.6,
+      JSON.stringify(np.points),
+    );
+    // two slow touch taps are not a double-tap and add nothing
+    await resetExample();
+    await tapWorld(85, 100);
+    await page.waitForTimeout(560);
+    await touchTap(63);
+    await page.waitForTimeout(620);
+    await touchTap(64);
+    await page.waitForTimeout(280);
+    s = await state();
+    np = s.items.find((i) => i.kind === 'polygon');
+    check('two slow touch taps do not add a node', np.n === 4, String(np.n));
+
+    // ---------- 15) double-click / double-tap a node removes it (never below 3 nodes)
+    await resetExample();
+    await tapWorld(85, 100); // select the polygon (4 nodes)
+    await page.waitForTimeout(540);
+    const v3 = await worldPos(52, 170); // the top-left node
+    await page.mouse.dblclick(v3.x, v3.y);
+    await page.waitForTimeout(320);
+    s = await state();
+    np = s.items.find((i) => i.kind === 'polygon');
+    nv = await page.evaluate(() => window.app.vertexSel);
+    check(
+      'double-clicking a polygon node removes it',
+      np.n === 3 &&
+        JSON.stringify(np.points) === JSON.stringify([[42, 52], [140, 44], [122, 150]]) &&
+        nv === null,
+      JSON.stringify({ pts: np.points, nv }),
+    );
+    await shot('31p-node-removed-dblclick');
+    await page.keyboard.press('Control+z');
+    await page.waitForTimeout(240);
+    s = await state();
+    np = s.items.find((i) => i.kind === 'polygon');
+    check(
+      'one undo restores the removed node',
+      np.n === 4 && JSON.stringify(np.points) === JSON.stringify([[42, 52], [140, 44], [122, 150], [52, 170]]),
+      JSON.stringify(np.points),
+    );
+
+    // remove one more node (4 → 3), then a further double-click is refused with a notice
+    await page.waitForTimeout(520);
+    const v2 = await worldPos(122, 150);
+    await page.mouse.dblclick(v2.x, v2.y);
+    await page.waitForTimeout(300);
+    s = await state();
+    np = s.items.find((i) => i.kind === 'polygon');
+    check('a second double-click removes another node (4 → 3)', np.n === 3, JSON.stringify(np.points));
+    await page.waitForTimeout(520);
+    const v0 = await worldPos(42, 52);
+    await page.mouse.dblclick(v0.x, v0.y);
+    await page.waitForTimeout(300);
+    s = await state();
+    np = s.items.find((i) => i.kind === 'polygon');
+    const toastsText = await page.locator('#toasts').innerText();
+    check(
+      'a triangle cannot lose a node: the double-click is refused with a notice',
+      np.n === 3 && /at least 3 nodes/.test(toastsText),
+      JSON.stringify({ n: np.n, toastsText }),
+    );
+
+    // touch: double-tap on a vertex removes it too
+    await resetExample();
+    await tapWorld(85, 100);
+    await page.waitForTimeout(560);
+    const tv = await worldPos(52, 170);
+    const touchTapAt = async (p, id) => {
+      await page.evaluate(
+        ({ x, y, id }) => {
+          const c = document.getElementById('view');
+          const base = { pointerId: id, pointerType: 'touch', clientX: x, clientY: y, bubbles: true, cancelable: true, isPrimary: true, button: 0 };
+          c.dispatchEvent(new PointerEvent('pointerdown', { ...base, buttons: 1 }));
+          c.dispatchEvent(new PointerEvent('pointerup', { ...base, buttons: 0 }));
+        },
+        { x: p.x, y: p.y, id },
+      );
+    };
+    await touchTapAt(tv, 71);
+    await page.waitForTimeout(90);
+    await touchTapAt(tv, 72);
+    await page.waitForTimeout(300);
+    s = await state();
+    np = s.items.find((i) => i.kind === 'polygon');
+    check(
+      'touch double-tap on a vertex removes that node',
+      np.n === 3 && JSON.stringify(np.points) === JSON.stringify([[42, 52], [140, 44], [122, 150]]),
+      JSON.stringify(np.points),
+    );
+    // a slow second tap on a vertex just selects it (no removal)
+    await resetExample();
+    await tapWorld(85, 100);
+    await page.waitForTimeout(560);
+    await touchTapAt(tv, 73);
+    await page.waitForTimeout(620);
+    await touchTapAt(tv, 74);
+    await page.waitForTimeout(280);
+    s = await state();
+    np = s.items.find((i) => i.kind === 'polygon');
+    check('two slow taps on a vertex do not remove it', np.n === 4, String(np.n));
   },
 
   async settings() {

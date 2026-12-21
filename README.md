@@ -100,6 +100,51 @@ wheel / pinch to zoom; the magnet button toggles catching (snapping).
   its incoming segment again. The inspector has numeric fields for position,
   size, rotation / radius / length / angle, plus name, string pattern and
   colour (colour sits below the pattern, just above Duplicate / Delete).
+  - **Add / remove polygon nodes** — **double-click** an edge on the sheet
+    (mouse) or **double-tap** it (touch) to insert a node right there on the
+    nearest edge (within ~12 px, ~22 px for touch); the new node becomes the
+    selected vertex and shows its segment pill. Clicking inside the polygon
+    away from its edges does not add one. **Double-click / double-tap a node**
+    to remove it — a polygon never drops below 3 nodes (a triangle answers
+    with a short notice instead). The polygon inspector's **Add node** button
+    inserts a node at the midpoint of the polygon's longest edge. Either way
+    it is one undo step, the outline keeps its shape when adding, and a
+    Triangle-tool triangle that gains nodes becomes an ordinary polygon.
+  - **Aspect lock** — the padlock button between **W** and **H** (polygon
+    inspector) keeps the aspect ratio: typing one scales the other in
+    proportion. The lock state is remembered between sessions. X / Y and W / H
+    share the same two inspector columns, so the fields and labels line up
+    whether the lock is on or off.
+  - **Z-order** — **To back** / **To front** in the inspector move the
+    selection to the bottom / top of the drawing (items later in the list draw
+    on top and are hit first). With several shapes selected their relative
+    order is kept.
+- **Multi-selection** — Ctrl/⌘-click or Shift-click shapes to add or remove
+  them; on touch, press-and-hold a shape to toggle it; **Ctrl+A** selects every
+  shape. **Ctrl-drag** (⌘-drag on macOS) on the Draw sheet draws a dashed
+  **selection box** with a live count of the shapes it touches: on release
+  every touched shape is added to the selection (shapes already selected stay
+  selected). Touching is geometric — a vertex, edge or the box crossing the
+  shape, the exact circle (not its bounding-box corner), a line segment, or
+  the text frame. A plain tap on a member collapses the selection to it,
+  tapping empty sheet or Escape clears it. (Shift-drag on empty sheet still
+  pans the sheet; Shift-click still toggles one shape.)
+  - The selection gets a group box with corner resize handles (uniform scale
+    around the opposite corner) and a rotate knob (turns every selected shape
+    around the group centre; snaps to 15° when the magnet is on). Dragging any
+    member moves the whole selection; all moving points of interest can catch
+    the rest of the drawing, and members never snap to each other.
+  - The multi inspector edits shared properties at once: **Name**, **X / Y**
+    (move the group), **W / H** (scale every selected shape evenly around the
+    bottom-left corner — W and H stay proportional), **Colour**, z-order and
+    Duplicate / Delete. Arrow keys nudge every selected shape (Shift: 10 mm).
+    **Name** gives every selected shape the same base name with `1 … x`
+    appended in drawing order (type `Star` → `Star 1`, `Star 2`, …; one undo
+    reverts the rename).
+  - Copy, cut, paste and duplicate work on the whole selection (duplicates /
+    pasted copies land 10 mm down-right and become the new selection; one undo
+    reverts the batch). Pattern, text/font settings and other per-shape
+    details are still edited one shape at a time.
 - **Number fields take little sums and arrow steps** — anywhere a number is
   accepted you can type an expression: `123+10`, `30+15`, `2000*2`, `120/4`,
   `(50-10)*2`, `-1.5`, and a decimal comma (`12,5`). Enter applies and shows
@@ -121,25 +166,24 @@ wheel / pinch to zoom; the magnet button toggles catching (snapping).
 - **String pattern** — any polygon or circle can be filled: a switch next to
   the "String pattern" caption turns the weave on and off. **Weave style**
   picks the formula:
-  - **Envelope** — string i joins perimeter point i to point `T·i` (the classic
-    cardioid/nephroid family; integer T gives envelopes, fractional T drifts).
-  - **Star** — string i jumps T points along the outline (`i → i + T`): crisp
-    star polygons and rosettes (the field is called **Step T**).
+  - **Classic** (formerly "Envelope") — string i joins perimeter point i to
+    point `T·i` (the classic cardioid/nephroid family; integer T gives
+    envelopes, fractional T drifts). T is called **Factor T**.
   - **Rose** — strings trace a rose curve `r = cos(T·θ)` around the centre of
     the shape; T is the petal count (**Petals T**, try 4–7).
-  - **Gear** — one unbroken thread zigzags from the outer outline to a 0.55×
-    inner copy of it and back again, turning T times (**Twist T**, try 2–9):
-    gears and spools with a clean hole; every chord joins the next one end to
-    end. Switching style resets T to a preset that shows it off.
+  Switching style resets T to a preset that shows it off (37 for Classic, 5 for
+  Rose). Older projects saved with the removed Star or Gear styles open as
+  Classic (the old `envelope` style maps there too).
   Number of strings N (3–400 on the slider; typing can go well beyond it, up
-  to 10000), factor T (integer or fractional — “Fractional T” allows values
+  to 10000), T (integer or fractional — “Fractional T” allows values
   between whole steps), rotate (shifts or turns the weave), bleed (`+` grows
   the frame past the edge, `−` pulls it inside; ±5 mm). Strings that would
   leave a concave shape are clipped to it. N and T are independent: T can
   exceed N (it simply wraps).
 - **Copy / paste / cut / duplicate** — Ctrl+C, Ctrl+X (cut = copy + delete the
-  shape and its layout rows), Ctrl+V, Ctrl+D (copies land 10 mm down-right).
-  Arrow keys nudge the selection 1 mm (Shift: 10 mm).
+  shape(s) and their layout rows), Ctrl+V, Ctrl+D (copies land 10 mm
+  down-right). Works on the whole selection. Arrow keys nudge the selection
+  1 mm (Shift: 10 mm).
 - **Undo / redo** — toolbar buttons or Ctrl+Z / Ctrl+Shift+Z. Continuous edits
   (drags, slider scrubs) count as one step. The sheet autosaves to
   `localStorage` after every change.
@@ -174,14 +218,23 @@ stroke geometry; text fill uses `fill-rule="nonzero"` so holes stay open.
 The layout list is the only place laser settings live: the drawing is pure
 geometry, the layout is the job ticket, top to bottom.
 
-- **Add from drawing** — a filled shape offers **Pattern** and **Outline**
+- **Add from drawing** — the drawing's shapes are listed **sorted by name**
+  (natural order: `Circle 2` before `Circle 10`, case ignored; equal names keep
+  drawing order). A filled shape offers **Pattern** and **Outline**
   (an unfilled shape only Outline, a line only Line), plus **Both** for a
   patterned shape: it adds the pattern row first and its outline right after
   as one undoable step. Text offers **Fill** (solid hatch), **Outline** (trace
   the contours / strokes) and **Both** (fill first, then outline); Engrave is
   single-stroke, so it only offers Outline. Add the same shape twice to
   engrave its fill and then its boundary; new rows start from the last
-  settings you typed.
+  settings you typed. **Add All** (in the dialog footer, left of **Done**)
+  opens a chooser like Add selected, in the same name order as the list and
+  as one undoable step:
+  - **Fills (patterns)** — Pattern for every woven shape (one pass), Fill for
+    fillable text; unfilled shapes and lines are skipped.
+  - **Outlines** — one Outline per shape, lines stay Line.
+  - **Both** — shape by shape: its fill/pattern first (if it has one), then
+    its outline, then the next shape.
 - **Add selected** — select a shape on the Layout sheet (the same selection the
   Draw section uses) or click a row's name, then press **Add selected**: a
   line or an unfilled shape is added straight away; a shape with a string
@@ -205,10 +258,13 @@ geometry, the layout is the job ticket, top to bottom.
 - **Multi-select** — tick several rows and the batch bar appears: fill any of
   Power / Speed / Passes and **Apply** sets it on every ticked row at once
   (blank fields are left alone; passes skip pattern rows), or press
-  **Delete N** to remove all ticked rows in one undoable step. The **×** in the
+  **Delete N** to remove all ticked rows in one undoable step. **Shift-click a
+  row's checkbox** to tick every job row from the last clicked row (the
+  anchor) to this one inclusive — upwards or downwards, and rows already
+  ticked stay ticked. Pause rows are skipped. The **×** in the
   batch header clears the ticks (*Select all* / *None* above the list do the
-  same for every row). Leaving the Layout section clears the ticks (the
-  selected shape itself stays selected for Draw).
+  same for every row and reset the Shift anchor). Leaving the Layout section
+  clears the ticks (the selected shape itself stays selected for Draw).
 - Rows stay linked to their shape: edit the shape and the job follows; delete
   the shape and its rows go too (undo restores everything).
 - **Remembered settings** — the last Power / Speed / Passes you typed into a
@@ -283,10 +339,13 @@ job alone. The app's pause/stop are conveniences, not a safety interlock.
   for engraving).
 - Text cannot be string-pattern filled (use solid hatch or outline); importing
   your own `.ttf`/`.otf` font is not built in yet.
-- Drawing selection is single-shape; multi-select exists only in the layout.
+- Pattern, text/font settings and the name are edited one shape at a time
+  (multi-selection shares geometry, colour, z-order and move / resize / rotate /
+  copy / paste / cut / duplicate / delete).
 - No G-code file export, SVG import, cut tabs, or cloud/import of anything but
   Loom's own JSON project files and the SVG export.
-- Real hardware is still untested; start with **Frame box**, then **Trace 2 %**,
+- Checked with the built-in simulator and a first real plot on an Atomstack
+  A5 Pro+ (Chrome, CH340); always start with **Frame box**, then **Trace 2 %**,
   then a low-power plot on scrap.
 
 ## Layout of the code
@@ -294,7 +353,7 @@ job alone. The app's pause/stop are conveniences, not a safety interlock.
 ```
 src/
   geometry.ts   points, rings, clipping, offsetting, arc-length perimeter
-  pattern.ts    the weave: start = i/N + phase, end = (T·i/N) + phase
+  pattern.ts    the weave: Classic (i/N → T·i/N) and Rose (r = cos(T·θ)), + phase
   doc.ts        shapes, layout entries, transforms, demo, sanitise, pattern cache
   snap.ts       catching: points of interest → edges → mm grid; moving-shape snap
   expr.ts       arithmetic for number fields (123+10, 2*(3+4), 12,5 …)

@@ -1,7 +1,21 @@
 import { describe, expect, it } from 'vitest';
 import { evalNumeric } from '../src/expr';
-import { circleRing, dist, makePerimeter, segmentInfo, shapePreview, signedArea, type Ring } from '../src/geometry';
-import { COLORS, baseAngle, baseSide, isEqui, itemBBox, itemRing, newDoc, opAllowed, patternSegments, sanitizeDoc } from '../src/doc';
+import { bboxOf, circleRing, dist, makePerimeter, nearestOnRing, segmentInfo, shapePreview, signedArea, type Ring } from '../src/geometry';
+import {
+  COLORS,
+  baseAngle,
+  baseSide,
+  isEqui,
+  itemBBox,
+  itemRing,
+  itemTouchesRect,
+  itemsByName,
+  itemsTouchingRect,
+  newDoc,
+  opAllowed,
+  patternSegments,
+  sanitizeDoc,
+} from '../src/doc';
 import {
   FONTS,
   isStrokeFont,
@@ -11,7 +25,6 @@ import {
   textSegments,
 } from '../src/fonts';
 import {
-  GEAR_INNER,
   WEAVE_STYLES,
   defaultTForStyle,
   generatePattern,
@@ -20,7 +33,7 @@ import {
 } from '../src/pattern';
 import { buildJob, jobBounds, jobOps } from '../src/gcode';
 import { drawingSvg, jobSvg } from '../src/svg';
-import { findSnap, movePois, snapMove } from '../src/snap';
+import { findSnap, movePois, snapMove, snapMoveMany } from '../src/snap';
 import type { Doc, Item, Pattern, Vec2 } from '../src/types';
 
 // ------------------------------------------------------------------ expressions
@@ -442,6 +455,27 @@ describe('catching while moving a whole shape', () => {
     expect(res.snap).toMatchObject({ kind: 'midpoint', itemId: 'l', p: { x: 250, y: 100 } });
     expect(res.delta.x).toBeCloseTo(200, 6);
     expect(res.delta.y).toBeCloseTo(100, 6);
+  });
+
+  it('snapMoveMany moves a whole selection: any member POI catches, members are excluded', () => {
+    const a = rect('a', 0, 0, 100, 100);
+    const b = rect('b', 50, 0, 100, 100); // overlaps A and moves with it
+    const c = rect('c', 300, 0, 100, 100);
+    const doc = docOf(a, b, c);
+    // raw +150.3/+0.2 puts B's bottom-right corner (150,0) ~0.36 mm from C's bottom-left (300,0)
+    const res = snapMoveMany(doc, [a, b], { x: 150.3, y: 0.2 }, 4, 'b', 1, true);
+    expect(res.snap).toMatchObject({ kind: 'corner', itemId: 'c', p: { x: 300, y: 0 } });
+    expect(res.delta.x).toBeCloseTo(150, 6);
+    expect(res.delta.y).toBeCloseTo(0, 6);
+    // all members are excluded from the targets (no snapping to A/B overlapping or old positions)
+    const lone = snapMoveMany(doc, [a, b], { x: 40.2, y: 0.3 }, 4, 'a', 0, false);
+    expect(lone.snap).toBeNull();
+    expect(lone.delta).toEqual({ x: 40.2, y: 0.3 });
+    // grid fallback rounds using the grabbed point of its own item
+    const grid = snapMoveMany(doc, [a, b], { x: 40.4, y: 0.6 }, 4, 'b', 0, true);
+    expect(grid.snap).toBeNull();
+    expect(grid.delta.x).toBeCloseTo(40, 6);
+    expect(grid.delta.y).toBeCloseTo(1, 6);
   });
 
   it('moves itemRing-free (pattern does not affect move snapping)', () => {
@@ -1054,6 +1088,188 @@ describe('layout Pause rows', () => {
   });
 });
 
+// ------------------------------------------------------------------ selection box (Shift-drag)
+
+describe('selection box hit test (itemTouchesRect)', () => {
+  const box = (x0: number, y0: number, x1: number, y1: number) => bboxOf([{ x: x0, y: y0 }, { x: x1, y: y1 }]);
+  const rect = (id: string, x0: number, y0: number, w: number, h: number): Item => ({
+    id,
+    kind: 'polygon',
+    name: id,
+    color: COLORS[1],
+    points: [
+      { x: x0, y: y0 },
+      { x: x0 + w, y: y0 },
+      { x: x0 + w, y: y0 + h },
+      { x: x0, y: y0 + h },
+    ],
+    rotation: 0,
+    pattern: null,
+  });
+  const circle = (id: string, cx: number, cy: number, r: number): Item => ({
+    id,
+    kind: 'circle',
+    name: id,
+    color: COLORS[0],
+    points: [{ x: cx, y: cy }],
+    radius: r,
+    rotation: 0,
+    pattern: null,
+  });
+  const line = (id: string, ax: number, ay: number, bx: number, by: number): Item => ({
+    id,
+    kind: 'line',
+    name: id,
+    color: COLORS[2],
+    points: [
+      { x: ax, y: ay },
+      { x: bx, y: by },
+    ],
+    rotation: 0,
+    pattern: null,
+  });
+
+  it('polygon: touching edges, corners and vertices counts; gaps do not', () => {
+    const p = rect('p', 0, 0, 100, 100);
+    expect(itemTouchesRect(p, box(25, 25, 75, 75))).toBe(true); // box entirely inside the polygon
+    expect(itemTouchesRect(p, box(-20, 40, 10, 60))).toBe(true); // crossing the left edge
+    expect(itemTouchesRect(p, box(100, 100, 150, 150))).toBe(true); // touching one corner exactly
+    expect(itemTouchesRect(p, box(40, -10, 60, 0))).toBe(true); // touching the bottom edge
+    expect(itemTouchesRect(p, box(100.5, 0, 150, 50))).toBe(false); // 0.5 mm gap beyond the right edge
+    expect(itemTouchesRect(p, box(-20, -20, -0.1, -0.1))).toBe(false); // outside the corner
+    expect(itemTouchesRect(p, box(150, 150, -150, -150))).toBe(true); // giant box (reversed corners) surrounds it
+    expect(itemTouchesRect(p, box(50, -10, 50, 150))).toBe(true); // zero-width box slicing through
+  });
+
+  it('circle: exact circle test, not its bounding box', () => {
+    const c = circle('c', 200, 50, 40); // bbox 160..240 × 10..90
+    // box inside the bounding box but outside the circle (near the bbox top-right corner)
+    expect(itemTouchesRect(c, box(236, 86, 238, 88))).toBe(false);
+    expect(itemTouchesRect(c, box(160, 10, 168, 18))).toBe(false);
+    // touching the rim (closest point of the box is 38 mm from the centre)
+    expect(itemTouchesRect(c, box(238, 50, 250, 60))).toBe(true);
+    // just 0.2 mm short of the rim: closest point (240.2, 50) → 40.2 from the centre
+    expect(itemTouchesRect(c, box(240.2, 50, 260, 60))).toBe(false);
+    // box entirely inside the circle
+    expect(itemTouchesRect(c, box(195, 45, 205, 55))).toBe(true);
+  });
+
+  it('line and text: segment test for lines, frame test for text', () => {
+    const l = line('l', 0, 0, 100, 100);
+    // overlaps the line's bounding box but not the line itself
+    expect(itemTouchesRect(l, box(95, 0, 105, 10))).toBe(false);
+    expect(itemTouchesRect(l, box(0, 95, 10, 105))).toBe(false);
+    expect(itemTouchesRect(l, box(95, 95, 105, 105))).toBe(true); // touches the end point
+    expect(itemTouchesRect(l, box(40, 55, 60, 70))).toBe(true); // crosses the diagonal
+    expect(itemTouchesRect(l, box(200, 0, 300, 100))).toBe(false);
+    // text: its text frame is the hit area
+    const t: Item = {
+      id: 't',
+      kind: 'text',
+      name: 't',
+      color: COLORS[0],
+      points: [{ x: 300, y: 200 }],
+      text: 'Hi',
+      font: 'sans',
+      fontSize: 20,
+      rotation: 0,
+      pattern: null,
+    };
+    const tb = itemBBox(t);
+    expect(itemTouchesRect(t, box(tb.minX - 10, tb.minY - 10, tb.minX - 1, tb.maxY + 10))).toBe(false);
+    expect(itemTouchesRect(t, box(tb.minX - 10, tb.minY - 10, tb.minX + 1, tb.minY + 1))).toBe(true);
+    expect(itemTouchesRect(t, box(tb.cx - 1, tb.cy - 1, tb.cx + 1, tb.cy + 1))).toBe(true);
+  });
+
+  it('itemsTouchingRect returns every touched shape in document (z) order', () => {
+    const a = rect('a', 0, 0, 50, 50);
+    const b = circle('b', 70, 25, 15);
+    const c = line('c', 200, 0, 250, 50);
+    const d = rect('d', 100, 0, 30, 30);
+    const doc = newDoc();
+    doc.items = [a, b, c, d];
+    // box over A's right edge and B's left rim
+    expect(itemsTouchingRect(doc, box(45, 10, 58, 40)).map((i) => i.id)).toEqual(['a', 'b']);
+    // box between B and D touches neither
+    expect(itemsTouchingRect(doc, box(88, 0, 97, 30)).map((i) => i.id)).toEqual([]);
+    // box over everything picks them all in doc order
+    expect(itemsTouchingRect(doc, box(-10, -10, 300, 100)).map((i) => i.id)).toEqual(['a', 'b', 'c', 'd']);
+  });
+});
+
+// ------------------------------------------------------------------ polygon node insertion
+
+describe('polygon node insertion helpers (nearestOnRing)', () => {
+  it('finds the edge, the projected point and the distance for any point', () => {
+    const pts: Vec2[] = [
+      { x: 0, y: 0 },
+      { x: 100, y: 0 },
+      { x: 100, y: 100 },
+      { x: 0, y: 100 },
+    ];
+    const r1 = nearestOnRing(pts, { x: 40, y: 3 })!;
+    expect(r1.index).toBe(0);
+    expect(r1.point.x).toBeCloseTo(40, 9);
+    expect(r1.point.y).toBeCloseTo(0, 9);
+    expect(r1.dist).toBeCloseTo(3, 9);
+    const r2 = nearestOnRing(pts, { x: 104, y: 70 })!;
+    expect(r2.index).toBe(1);
+    expect(r2.point.x).toBeCloseTo(100, 9);
+    expect(r2.point.y).toBeCloseTo(70, 9);
+    expect(r2.dist).toBeCloseTo(4, 9);
+    // the last edge wraps from pts[3] back to pts[0]
+    const r3 = nearestOnRing(pts, { x: -2, y: 30 })!;
+    expect(r3.index).toBe(3);
+    expect(r3.point.x).toBeCloseTo(0, 9);
+    expect(r3.point.y).toBeCloseTo(30, 9);
+    expect(r3.dist).toBeCloseTo(2, 9);
+    // beyond a corner the closest point clamps to the corner
+    const r4 = nearestOnRing(pts, { x: 110, y: 110 })!;
+    expect(r4.point.x).toBeCloseTo(100, 9);
+    expect(r4.point.y).toBeCloseTo(100, 9);
+    expect(r4.dist).toBeCloseTo(Math.hypot(10, 10), 9);
+    // inserting that projected point on the reported edge keeps the outline's shape
+    const inserted = pts.slice();
+    inserted.splice(r1.index + 1, 0, r1.point);
+    expect(inserted).toHaveLength(5);
+    expect(inserted[1]).toEqual({ x: 40, y: 0 });
+    expect(signedArea(inserted)).toBeCloseTo(signedArea(pts), 9);
+    expect(nearestOnRing([{ x: 0, y: 0 }], { x: 1, y: 1 })).toBeNull();
+  });
+});
+
+// ------------------------------------------------------------------ Add from drawing order
+
+describe('Add from drawing name order (itemsByName)', () => {
+  const named = (name: string): Item => ({
+    id: name,
+    kind: 'polygon',
+    name,
+    color: COLORS[0],
+    points: [],
+    rotation: 0,
+    pattern: null,
+  });
+
+  it('sorts by name naturally (numbers count, case ignored) and keeps drawing order on ties', () => {
+    const src = [named('Polygon 1'), named('Circle 10'), named('Line 1'), named('circle 2'), named('Circle 1'), named('Circle 2')];
+    expect(itemsByName(src).map((i) => i.name)).toEqual([
+      'Circle 1',
+      'circle 2', // tie with "Circle 2" (case-insensitive) → earlier drawing order first
+      'Circle 2',
+      'Circle 10',
+      'Line 1',
+      'Polygon 1',
+    ]);
+    // the input array is not reordered
+    expect(src.map((i) => i.name)).toEqual(['Polygon 1', 'Circle 10', 'Line 1', 'circle 2', 'Circle 1', 'Circle 2']);
+    expect(itemsByName([])).toEqual([]);
+    // the example doc reads Circle 1, Polygon 1, Line 1 when sorted by name
+    const ex = sanitizeDoc({ items: [{ id: 'p', kind: 'polygon', name: 'Polygon 1', points: [{ x: 0, y: 0 }, { x: 50, y: 0 }, { x: 20, y: 40 }] }, { id: 'l', kind: 'line', name: 'Line 1', points: [{ x: 0, y: 0 }, { x: 10, y: 10 }] }, { id: 'c', kind: 'circle', name: 'Circle 1', points: [{ x: 5, y: 5 }], radius: 5 }] })!;
+    expect(itemsByName(ex.items).map((i) => i.id)).toEqual(['c', 'l', 'p']);
+  });
+});
+
 // ------------------------------------------------------------------ weave styles
 
 describe('weave styles', () => {
@@ -1064,7 +1280,7 @@ describe('weave styles', () => {
     float: false,
     phase: 0,
     margin: 0,
-    style: 'envelope',
+    style: 'classic',
     ...over,
   });
   const perim = makePerimeter(ring);
@@ -1072,28 +1288,19 @@ describe('weave styles', () => {
     expect(Math.hypot(a.x - b.x, a.y - b.y)).toBeLessThan(tol);
   };
 
-  it('star: string i joins point i to point i + T along the outline', () => {
-    const res = generatePattern(ring, pat({ style: 'star', n: 12, t: 3 }));
-    expect(res.strings).toBe(12);
-    expect(res.segments).toHaveLength(12);
-    expectClose(res.segments[0][0], perim.at(0));
+  it('classic: string i joins perimeter point i to point T·i', () => {
+    const res = generatePattern(ring, pat({ style: 'classic', n: 12, t: 3 }));
+    // i = 0 and i = 6 degenerate (end = start) → 10 strings
+    expect(res.strings).toBe(10);
+    expect(res.segments).toHaveLength(10);
+    // first emitted chord is i = 1: perimeter 1/12 → perimeter 3/12
+    expectClose(res.segments[0][0], perim.at(1 / 12));
     expectClose(res.segments[0][1], perim.at(3 / 12));
-    // all chords are the same length on a circle
-    const len0 = dist(res.segments[0][0], res.segments[0][1]);
-    for (const [a, b] of res.segments) expect(dist(a, b)).toBeCloseTo(len0, 2);
-    // T = N/2 gives diameters through the centre
-    const dia = generatePattern(ring, pat({ style: 'star', n: 12, t: 6 }));
-    for (const [a, b] of dia.segments) {
-      expect(Math.abs(a.x + b.x)).toBeLessThan(0.3);
-      expect(Math.abs(a.y + b.y)).toBeLessThan(0.3);
-    }
-    // phase moves the start along the outline
-    const turned = generatePattern(ring, pat({ style: 'star', n: 12, t: 3, phase: 0.25 }));
-    expectClose(turned.segments[0][0], perim.at(0.25));
-    // differs from the envelope at the same N and T (the envelope skips its degenerate chords)
-    const env = generatePattern(ring, pat({ style: 'envelope', n: 12, t: 3 }));
-    expect(env.strings).toBeLessThan(12);
-    expect(Math.abs(env.length - res.length)).toBeGreaterThan(1);
+    // phase shifts the first emitted chord start
+    const turned = generatePattern(ring, pat({ style: 'classic', n: 12, t: 3, phase: 0.25 }));
+    expectClose(turned.segments[0][0], perim.at(1 / 12 + 0.25));
+    // T = 2 gives the classic cardioid-like envelope (11 strings for N = 12)
+    expect(generatePattern(ring, pat({ style: 'classic', n: 12, t: 2 })).strings).toBe(11);
   });
 
   it('rose: strings trace r = cos(T·θ) around the frame centre', () => {
@@ -1121,69 +1328,43 @@ describe('weave styles', () => {
     expect(Math.abs(five.length - res.length)).toBeGreaterThan(1);
   });
 
-  it('gear: one continuous thread zigzags outer → inner → outer, turning T times', () => {
-    const res = generatePattern(ring, pat({ style: 'gear', n: 24, t: 3 }));
-    expect(res.strings).toBe(48); // two chords per outer step
-    expect(res.segments).toHaveLength(48);
-    const inner = makePerimeter(ring.map((q) => ({ x: q.x * GEAR_INNER, y: q.y * GEAR_INNER })));
-    // chord 0: outer(0) → inner(0); chord 1: inner(0) → outer(1/24); chord 2: outer(1/24) → inner(3/24) …
-    expectClose(res.segments[0][0], perim.at(0));
-    expectClose(res.segments[0][1], inner.at(0));
-    expectClose(res.segments[1][0], inner.at(0));
-    expectClose(res.segments[1][1], perim.at(1 / 24));
-    expectClose(res.segments[2][0], perim.at(1 / 24));
-    expectClose(res.segments[2][1], inner.at(3 / 24)); // T = 3 → inner pen turns three times as fast
-    // every chord shares its ends with its neighbours — one closed, unbroken loop
-    for (let i = 0; i < res.segments.length; i++) {
-      const next = res.segments[(i + 1) % res.segments.length];
-      expectClose(res.segments[i][1], next[0], 0.05);
-    }
-    // every chord runs between the outer edge and the inner rail
-    for (const [a, b] of res.segments) {
-      const ra = Math.hypot(a.x, a.y);
-      const rb = Math.hypot(b.x, b.y);
-      expect(Math.min(ra, rb)).toBeLessThan(50 * GEAR_INNER + 0.6);
-      expect(Math.max(ra, rb)).toBeGreaterThan(49.5);
-    }
-    // T = 0: the inner turn stays at one point — a continuous fan
-    const fan = generatePattern(ring, pat({ style: 'gear', n: 24, t: 0 }));
-    expect(fan.strings).toBe(48);
-    for (let i = 0; i < fan.segments.length; i += 2) {
-      expectClose(fan.segments[i][1], inner.at(0));
-      expectClose(fan.segments[i + 1][0], inner.at(0));
-    }
-    // differs from the envelope with the same N and T
-    const env = generatePattern(ring, pat({ style: 'envelope', n: 24, t: 3 }));
-    expect(Math.abs(env.length - res.length)).toBeGreaterThan(1);
-  });
-
-  it('old files default to envelope; the style survives sanitise and invalidates the cache', () => {
+  it('legacy styles map to Classic; the style survives sanitise and invalidates the cache', () => {
     const clean = sanitizeDoc({
       items: [
         { id: 'a', kind: 'circle', points: [{ x: 50, y: 50 }], radius: 20, pattern: { n: 30, t: 7 } },
         { id: 'b', kind: 'circle', points: [{ x: 50, y: 50 }], radius: 20, pattern: { n: 30, t: 7, style: 'gear' } },
-        { id: 'c', kind: 'circle', points: [{ x: 50, y: 50 }], radius: 20, pattern: { n: 30, t: 7, style: 'bogus' } },
+        { id: 'c', kind: 'circle', points: [{ x: 50, y: 50 }], radius: 20, pattern: { n: 30, t: 7, style: 'star' } },
+        { id: 'd', kind: 'circle', points: [{ x: 50, y: 50 }], radius: 20, pattern: { n: 30, t: 7, style: 'envelope' } },
+        { id: 'e', kind: 'circle', points: [{ x: 50, y: 50 }], radius: 20, pattern: { n: 30, t: 7, style: 'rose' } },
+        { id: 'f', kind: 'circle', points: [{ x: 50, y: 50 }], radius: 20, pattern: { n: 30, t: 7, style: 'bogus' } },
       ],
     })!;
-    expect(clean.items.map((i) => i.pattern?.style)).toEqual(['envelope', 'gear', 'envelope']);
+    expect(clean.items.map((i) => i.pattern?.style)).toEqual([
+      'classic',
+      'classic',
+      'classic',
+      'classic',
+      'rose',
+      'classic',
+    ]);
     // patternSegments cache: same item id, switching style recomputes the geometry
     const it = clean.items[1];
     const g1 = patternSegments(it);
-    const lenGear = g1.length;
-    it.pattern!.style = 'envelope';
+    const lenClassic = g1.length;
+    it.pattern!.style = 'rose';
     const g2 = patternSegments(it);
     expect(g2).not.toBe(g1);
-    expect(g2.length).not.toBe(lenGear);
-    // selector options, per-style T labels and presets
-    expect(WEAVE_STYLES.map((s) => s.id)).toEqual(['envelope', 'star', 'rose', 'gear']);
-    expect(weaveStyleInfo('star').tLabel).toBe('Step T');
+    expect(g2.length).not.toBe(lenClassic);
+    // selector options: only Classic & Rose remain, with their labels and presets
+    expect(WEAVE_STYLES.map((s) => s.id)).toEqual(['classic', 'rose']);
+    expect(WEAVE_STYLES.map((s) => s.label)).toEqual(['Classic', 'Rose']);
+    expect(weaveStyleInfo('classic').tLabel).toBe('Factor T');
     expect(weaveStyleInfo('rose').tLabel).toBe('Petals T');
-    expect(weaveStyleInfo('gear').tLabel).toBe('Twist T');
-    expect(normaliseWeaveStyle('nope')).toBe('envelope');
-    expect(defaultTForStyle('envelope', 90)).toBe(37);
-    expect(defaultTForStyle('star', 90)).toBe(31);
+    expect(normaliseWeaveStyle('nope')).toBe('classic');
+    expect(normaliseWeaveStyle('star')).toBe('classic');
+    expect(normaliseWeaveStyle('gear')).toBe('classic');
+    expect(defaultTForStyle('classic', 90)).toBe(37);
     expect(defaultTForStyle('rose', 90)).toBe(5);
-    expect(defaultTForStyle('gear', 90)).toBe(7);
   });
 
   it('concave shapes clip every weave style to the frame', () => {
@@ -1196,7 +1377,7 @@ describe('weave styles', () => {
       { x: 40, y: 100 },
       { x: 0, y: 100 },
     ];
-    for (const style of ['envelope', 'star', 'rose', 'gear'] as const) {
+    for (const style of ['classic', 'rose'] as const) {
       const res = generatePattern(l, pat({ style, n: 40, t: 7 }));
       expect(res.segments.length, style).toBeGreaterThan(5);
       // every segment midpoint lies inside the L (in the notch x > 40, y > 40)

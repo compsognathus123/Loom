@@ -1,10 +1,13 @@
 import {
+  type BBox,
   type Seg,
   type ShapeTool,
   angleOf,
+  bboxOf,
   clamp,
   deg,
   dist,
+  nearestOnRing,
   normDeg,
   polar,
   rad,
@@ -30,6 +33,8 @@ import {
   isEqui,
   itemBBox,
   itemCenter,
+  itemsByName,
+  itemsTouchingRect,
   kindLabel,
   lineAngle,
   lineLength,
@@ -58,7 +63,7 @@ import {
   textLayout,
   textStyleOf,
 } from './fonts';
-import { findSnap, movePois, snapMove, type SnapResult } from './snap';
+import { findSnap, movePois, snapMoveMany, type SnapResult } from './snap';
 import { Viewport } from './view';
 import {
   TRACE_POWER,
@@ -108,6 +113,7 @@ export type PatternField = 'n' | 't' | 'rotate' | 'margin';
 
 const STORAGE_KEY = 'loom.doc.v1';
 const SETTINGS_KEY = 'loom.laserSettings.v1';
+const ASPECT_KEY = 'loom.aspectLock.v1';
 const PAPER = '#fffdf9';
 const DESK = '#efe8db';
 const ACCENT = '#cf5a1e';
@@ -160,10 +166,12 @@ interface GestureBase {
   downWorld: Vec2;
 }
 
+type MoveBase = { id: string; item: Item };
+
 type Gesture =
   | (GestureBase & { type: 'pan'; sx: number; sy: number; tx: number; ty: number })
   | { type: 'pinch'; d0: number; scale0: number; wx: number; wy: number }
-  | (GestureBase & { type: 'move'; itemId: string; base: Item; grabIndex: number })
+  | (GestureBase & { type: 'move'; leadId: string; bases: MoveBase[]; grabIndex: number })
   | (GestureBase & { type: 'vertex'; itemId: string; index: number; base: Item })
   | (GestureBase & { type: 'radius'; itemId: string; base: Item })
   | (GestureBase & {
@@ -181,7 +189,22 @@ type Gesture =
       pivot: Vec2;
       startAngle: number;
       baseRot: number;
-    });
+    })
+  | (GestureBase & {
+      type: 'scaleGroup';
+      bases: MoveBase[];
+      anchor: Vec2;
+      corner: Vec2;
+      cornerKey: Corner;
+    })
+  | (GestureBase & {
+      type: 'rotateGroup';
+      bases: MoveBase[];
+      pivot: Vec2;
+      startAngle: number;
+    })
+  /** Ctrl/⌘-drag on the Draw sheet: a selection box (touched shapes are added on release). */
+  | (GestureBase & { type: 'marquee' });
 
 interface GhostSpec {
   text: string;
@@ -209,6 +232,30 @@ export interface JobInfo {
 
 const byId = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
 const midOf = (a: Vec2, b: Vec2): Vec2 => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+
+function unionBBox(items: Item[]): BBox {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const it of items) {
+    const b = itemBBox(it);
+    if (b.minX < minX) minX = b.minX;
+    if (b.minY < minY) minY = b.minY;
+    if (b.maxX > maxX) maxX = b.maxX;
+    if (b.maxY > maxY) maxY = b.maxY;
+  }
+  return {
+    minX,
+    minY,
+    maxX,
+    maxY,
+    w: maxX - minX,
+    h: maxY - minY,
+    cx: (minX + maxX) / 2,
+    cy: (minY + maxY) / 2,
+  };
+}
 const signedDeg = (a: number): string => `${a >= 0 ? '+' : ''}${fmtNum(a, 1)}°`;
 /** Pill text: first segment shows a signed heading from +X; later ones the smaller angle (no sign). */
 const segText = (l: number, a: number, first = false): string =>
@@ -229,9 +276,25 @@ export class App {
   section: Section = 'draw';
   tool: Tool = 'select';
   snapEnabled = true;
-  selectedId: string | null = null;
-  clipboard: Item | null = null;
+  /** All selected shapes (Draw section). Ctrl/Shift-click or long-press toggles membership. */
+  readonly selection = new Set<string>();
+  private _selectedId: string | null = null;
+  /** Primary (last-clicked) selected shape id; assigning it resets the selection to just that shape. */
+  get selectedId(): string | null {
+    return this._selectedId;
+  }
+  set selectedId(v: string | null) {
+    this._selectedId = v;
+    this.selection.clear();
+    if (v) this.selection.add(v);
+  }
+  /** Remember the W ↔ H aspect-ratio lock. */
+  aspectLocked = false;
+  /** Shapes on the copy/cut clipboard (one entry = single shape). */
+  clipboard: Item[] | null = null;
   readonly layoutSelection = new Set<string>();
+  /** Last layout row ticked without Shift — the anchor for Shift-click range selection. */
+  private layoutAnchorId: string | null = null;
   goMode = false;
   /** "Set cursor position" armed: the next sheet tap only moves the software cursor. */
   cursorMode = false;
@@ -288,6 +351,12 @@ export class App {
   private pointers = new Map<number, { x: number; y: number }>();
   private gesture: Gesture | null = null;
   private dragMoved = false;
+  private longPressTimer = 0;
+  /** Last tap on a shape or a polygon vertex (Draw · Select): a second quick tap adds / removes a node. */
+  private lastTap:
+    | { t: number; screen: Vec2; kind: 'shape' }
+    | { t: number; screen: Vec2; kind: 'vertex'; itemId: string; index: number }
+    | null = null;
   private hoverScreen: Vec2 | null = null;
   private hoverWorld: Vec2 | null = null;
   private snapShown: SnapResult | null = null;
@@ -308,6 +377,11 @@ export class App {
   constructor() {
     this.hist = new UndoHistory<Doc>(this.loadDoc(), cloneDoc, docsEqual);
     this.lastSettings = this.loadLaserSettings();
+    try {
+      this.aspectLocked = localStorage.getItem(ASPECT_KEY) === '1';
+    } catch {
+      /* storage may be blocked */
+    }
   }
 
   /** Last Power / Speed / Passes the user typed (remembered across sessions for new rows). */
@@ -537,6 +611,18 @@ export class App {
     return this.selectedId ? (findItem(this.doc, this.selectedId) ?? null) : null;
   }
 
+  /** All selected shapes in document (z) order. */
+  selectedItems(): Item[] {
+    if (!this.selection.size) return [];
+    return this.doc.items.filter((it) => this.selection.has(it.id));
+  }
+
+  /** Union bounding box of the whole selection, or null. */
+  selectionBBox(): BBox | null {
+    const items = this.selectedItems();
+    return items.length ? unionBBox(items) : null;
+  }
+
   itemAtWorld(p: Vec2): Item | null {
     const tol = HIT_PX / this.view.scale;
     for (let i = this.doc.items.length - 1; i >= 0; i--) {
@@ -702,7 +788,15 @@ export class App {
 
   private sanitizeSelection(): void {
     const doc = this.doc;
-    if (this.selectedId && !findItem(doc, this.selectedId)) this.selectedId = null;
+    for (const id of [...this.selection]) {
+      if (!findItem(doc, id)) this.selection.delete(id);
+    }
+    if (this._selectedId && !findItem(doc, this._selectedId)) this._selectedId = null;
+    if (this._selectedId && !this.selection.has(this._selectedId)) this.selection.add(this._selectedId);
+    if (!this._selectedId && this.selection.size) {
+      const ids = [...this.selection];
+      this._selectedId = ids[ids.length - 1] ?? null;
+    }
     if (this.vertexSel) {
       const it = findItem(doc, this.vertexSel.itemId);
       if (!it || it.kind !== 'polygon' || it.id !== this.selectedId || this.vertexSel.index >= it.points.length) {
@@ -711,6 +805,9 @@ export class App {
     }
     for (const id of [...this.layoutSelection]) {
       if (!doc.layout.some((e) => e.id === id)) this.layoutSelection.delete(id);
+    }
+    if (this.layoutAnchorId && !doc.layout.some((e) => e.op !== 'pause' && e.id === this.layoutAnchorId)) {
+      this.layoutAnchorId = null;
     }
   }
 
@@ -793,7 +890,7 @@ export class App {
         }
         return this.tool === 'triangle' ? 'Tap to place the first base corner' : 'Tap to place the first corner';
       }
-      return 'Drag to move · use the handles to reshape · drag empty space to pan';
+      return 'Drag to move · Ctrl-drag a box to multi-select · Ctrl/Shift-click or long-press to toggle · drag empty space to pan';
     }
     if (this.section === 'layout') {
       return this.layoutEntryCount()
@@ -809,6 +906,7 @@ export class App {
 
   setSection(s: Section): void {
     if (this.section === s) return;
+    this.blurPanelField();
     if (this.editor) this.applyEditor();
     if (this.draft) {
       this.draft = null;
@@ -816,11 +914,14 @@ export class App {
     }
     this.section = s;
     this.vertexSel = null;
+    this.lastTap = null;
     this.goMode = false;
     this.cursorMode = false;
     this.closeToolFly();
+    // Layout / Laser work with one primary shape: collapse a multi-selection to it
+    this.setSelection(this._selectedId ? [this._selectedId] : [], this._selectedId);
     // ticked layout rows belong to Layout only; the selected shape itself persists
-    this.layoutSelection.clear();
+    this.clearLayoutSelection();
     this.updatePanel(true);
     this.draw();
   }
@@ -832,6 +933,7 @@ export class App {
     this.draft = null;
     this.tool = t;
     this.vertexSel = null;
+    this.lastTap = null;
     this.snapShown = null;
     this.updateChrome();
     this.draw();
@@ -843,19 +945,115 @@ export class App {
     this.draw();
   }
 
+  /** Blur any focused inspector field so its pending edit commits to the shape it belongs to. */
+  private blurPanelField(): void {
+    const a = document.activeElement as HTMLElement | null;
+    if (
+      a &&
+      this.panel.contains(a) &&
+      (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.tagName === 'SELECT')
+    ) {
+      a.blur();
+    }
+  }
+
+  /** Set the whole selection (ids not in the document are ignored). */
+  setSelection(ids: string[], primary: string | null = null): void {
+    this.selection.clear();
+    for (const id of ids) if (findItem(this.doc, id)) this.selection.add(id);
+    this._selectedId =
+      primary && this.selection.has(primary)
+        ? primary
+        : this.selection.size
+          ? [...this.selection][this.selection.size - 1]
+          : null;
+  }
+
+  private restoreSelection(ids: string[], primary: string | null): void {
+    this.setSelection(ids, primary);
+  }
+
   selectItem(id: string | null): void {
-    if (this.selectedId === id) {
+    if (this.selectedId === id && this.selection.size <= 1) {
       if (this.vertexSel) {
         this.vertexSel = null;
         this.draw();
       }
       return;
     }
+    this.blurPanelField();
     if (this.editor) this.applyEditor();
-    this.selectedId = id;
+    this.selectedId = id; // setter resets the selection to just this shape (or nothing)
     this.vertexSel = null;
     this.updatePanel(true);
     this.draw();
+  }
+
+  /** Ctrl/Shift-click (or long-press on touch): add or remove one shape from the selection. */
+  toggleSelectItem(id: string): void {
+    if (!findItem(this.doc, id)) return;
+    if (this.editor) this.applyEditor();
+    this.blurPanelField();
+    this.vertexSel = null;
+    if (this.selection.has(id)) {
+      this.selection.delete(id);
+      if (this._selectedId === id) {
+        const ids = [...this.selection];
+        this._selectedId = ids.length ? ids[ids.length - 1] : null;
+      }
+    } else {
+      this.selection.add(id);
+      this._selectedId = id;
+    }
+    this.updatePanel(true);
+    this.draw();
+  }
+
+  selectAllItems(): void {
+    if (this.section !== 'draw' || this.tool !== 'select' || !this.doc.items.length) return;
+    if (this.editor) this.applyEditor();
+    this.blurPanelField();
+    this.vertexSel = null;
+    const ids = this.doc.items.map((i) => i.id);
+    this.setSelection(ids, ids[ids.length - 1] ?? null);
+    this.updatePanel(true);
+    this.draw();
+  }
+
+  /** Ctrl/⌘-drag selection box release: add every shape the box touches to the selection. */
+  private selectInMarquee(rect: BBox): void {
+    const hits = itemsTouchingRect(this.doc, rect);
+    this.blurPanelField();
+    this.vertexSel = null;
+    if (hits.length) {
+      const ids = [...this.selection];
+      let primary = this._selectedId;
+      for (const it of hits) {
+        if (this.selection.has(it.id)) continue;
+        ids.push(it.id);
+        primary = it.id;
+      }
+      this.setSelection(ids, primary);
+    }
+    this.updatePanel(true);
+    this.draw();
+  }
+
+  /** World rect of the in-progress Ctrl-drag selection box; null unless dragging one. */
+  private marqueeRect(): BBox | null {
+    const g = this.gesture;
+    if (!g || g.type !== 'marquee' || !this.dragMoved || !this.hoverScreen) return null;
+    return bboxOf([g.downWorld, this.view.toWorld(this.hoverScreen.x, this.hoverScreen.y)]);
+  }
+
+  toggleAspectLock(): void {
+    this.aspectLocked = !this.aspectLocked;
+    try {
+      localStorage.setItem(ASPECT_KEY, this.aspectLocked ? '1' : '0');
+    } catch {
+      /* storage may be blocked */
+    }
+    this.updatePanel(false);
   }
 
   // ================================================================ document commands (draw)
@@ -866,7 +1064,7 @@ export class App {
     this.tool = 'select';
     this.selectedId = null;
     this.vertexSel = null;
-    this.layoutSelection.clear();
+    this.clearLayoutSelection();
     this.hist.replace(demoDoc());
     this.saveNow();
     this.fitView();
@@ -881,7 +1079,7 @@ export class App {
     this.tool = 'select';
     this.selectedId = null;
     this.vertexSel = null;
-    this.layoutSelection.clear();
+    this.clearLayoutSelection();
     this.hist.replace(newDoc());
     this.saveNow();
     this.fitView();
@@ -1012,7 +1210,7 @@ export class App {
     this.draft = null;
     this.vertexSel = null;
     this.selectedId = null;
-    this.layoutSelection.clear();
+    this.clearLayoutSelection();
     this.goMode = false;
     this.tool = 'select';
     this.hist.replace(doc);
@@ -1027,82 +1225,93 @@ export class App {
   }
 
   copySelected(): void {
-    const item = this.selectedItem();
-    if (!item) return;
-    this.clipboard = structuredClone(item);
-    toast(`Copied ${item.name}`, 'info');
+    const items = this.selectedItems();
+    if (!items.length) return;
+    this.clipboard = items.map((i) => structuredClone(i));
+    toast(items.length === 1 ? `Copied ${items[0].name}` : `Copied ${items.length} shapes`, 'info');
   }
 
   cutSelected(): void {
-    const item = this.selectedItem();
-    if (!item) return;
-    this.clipboard = structuredClone(item);
+    const items = this.selectedItems();
+    if (!items.length) return;
+    this.clipboard = items.map((i) => structuredClone(i));
     if (this.editor) this.cancelEditor();
     this.deleteSelected();
-    toast(`Cut ${item.name} — paste it anywhere with Ctrl+V`, 'info');
+    toast(
+      items.length === 1
+        ? `Cut ${items[0].name} — paste it anywhere with Ctrl+V`
+        : `Cut ${items.length} shapes — paste them anywhere with Ctrl+V`,
+      'info',
+    );
   }
 
   paste(): void {
     const src = this.clipboard;
-    if (!src) return;
+    if (!src || !src.length) return;
     if (this.editor) this.applyEditor();
-    const out: { item: Item | null } = { item: null };
+    const out: { ids: string[] } = { ids: [] };
     this.hist.commit((dr) => {
-      const n = ++dr.counters[src.kind];
-      const it = structuredClone(src);
-      it.id = newId();
-      it.name = `${kindLabel(src.kind)} ${n}`;
-      moveItem(it, 10, -10);
-      dr.items.push(it);
-      out.item = it;
+      for (const s of src) {
+        const n = ++dr.counters[s.kind];
+        const it = structuredClone(s);
+        it.id = newId();
+        it.name = `${kindLabel(s.kind)} ${n}`;
+        moveItem(it, 10, -10);
+        dr.items.push(it);
+        out.ids.push(it.id);
+      }
     });
-    if (out.item) {
+    if (out.ids.length) {
       this.tool = 'select';
-      this.selectedId = out.item.id;
       this.vertexSel = null;
+      this.setSelection(out.ids, out.ids[out.ids.length - 1] ?? null);
       this.section = 'draw';
       this.afterCommit(true);
     }
   }
 
   duplicateSelected(): void {
-    const item = this.selectedItem();
-    if (!item) return;
+    const items = this.selectedItems();
+    if (!items.length) return;
     if (this.editor) this.applyEditor();
-    const out: { item: Item | null } = { item: null };
+    const out: { ids: string[] } = { ids: [] };
     this.hist.commit((dr) => {
-      const src = dr.items.find((i) => i.id === item.id);
-      if (!src) return;
-      const n = ++dr.counters[src.kind];
-      const it = structuredClone(src);
-      it.id = newId();
-      it.name = `${kindLabel(src.kind)} ${n}`;
-      moveItem(it, 10, -10);
-      const idx = dr.items.findIndex((i) => i.id === src.id);
-      dr.items.splice(idx + 1, 0, it);
-      out.item = it;
+      const next: Item[] = [];
+      for (const it of dr.items) {
+        next.push(it);
+        if (!this.selection.has(it.id)) continue;
+        const n = ++dr.counters[it.kind];
+        const copy = structuredClone(it);
+        copy.id = newId();
+        copy.name = `${kindLabel(it.kind)} ${n}`;
+        moveItem(copy, 10, -10);
+        next.push(copy);
+        out.ids.push(copy.id);
+      }
+      dr.items = next;
     });
-    if (out.item) {
+    if (out.ids.length) {
       this.tool = 'select';
-      this.selectedId = out.item.id;
       this.vertexSel = null;
+      this.setSelection(out.ids, out.ids[out.ids.length - 1] ?? null);
       this.afterCommit(true);
     }
   }
 
   deleteSelected(): void {
-    const item = this.selectedItem();
-    if (!item) return;
+    const items = this.selectedItems();
+    if (!items.length) return;
     if (this.editor) this.cancelEditor();
+    const ids = new Set(items.map((i) => i.id));
     this.hist.commit((dr) => {
-      dr.items = dr.items.filter((i) => i.id !== item.id);
+      dr.items = dr.items.filter((i) => !ids.has(i.id));
       const removed = new Set(
-        dr.layout.filter((e): e is Entry => e.op !== 'pause' && e.itemId === item.id).map((e) => e.id),
+        dr.layout.filter((e): e is Entry => e.op !== 'pause' && ids.has(e.itemId)).map((e) => e.id),
       );
-      dr.layout = dr.layout.filter((e) => e.op === 'pause' || e.itemId !== item.id);
+      dr.layout = dr.layout.filter((e) => e.op === 'pause' || !ids.has(e.itemId));
       for (const id of removed) this.layoutSelection.delete(id);
     });
-    this.selectedId = null;
+    this.setSelection([]);
     this.vertexSel = null;
     this.tool = 'select';
     this.afterCommit(true);
@@ -1116,12 +1325,182 @@ export class App {
     this.refreshLive();
   }
 
-  setItemColor(hex: string): void {
-    const item = this.selectedItem();
-    if (!item || !/^#[0-9a-fA-F]{6}$/.test(hex)) return;
+  /**
+   * Multi-selection Name: rename every selected shape "<base> 1", "<base> 2", …
+   * in document (drawing) order. An empty base is ignored so clearing the field
+   * while retyping never numbers nameless shapes.
+   */
+  setSelectionName(v: string): void {
+    const items = this.selectedItems();
+    const base = v.trim();
+    if (!items.length || !base) return;
+    // trim the base uniformly so 1..9 and 10..x keep the same base and stay within 40 chars
+    const room = Math.max(1, 40 - (String(items.length).length + 1));
+    const clean = base.slice(0, room);
     this.hist.begin();
-    item.color = hex;
+    items.forEach((it, i) => {
+      it.name = `${clean} ${i + 1}`;
+    });
+    this.refreshLive();
+  }
+
+  /** Common base name when the selection is already "<base> 1" … "<base> N" in drawing order; else null. */
+  selectionNameBase(): string | null {
+    const items = this.selectedItems();
+    if (!items.length) return null;
+    let base: string | null = null;
+    for (let i = 0; i < items.length; i++) {
+      const m = /^(.*) (\d+)$/.exec(items[i].name);
+      if (!m || Number(m[2]) !== i + 1) return null;
+      if (base === null) base = m[1];
+      else if (base !== m[1]) return null;
+    }
+    return base;
+  }
+
+  // ---- polygon nodes
+
+  /**
+   * Double-click / double-tap: insert a node on the selected polygon's edge
+   * nearest to `world`, provided that edge is within `tolMm`. The new node
+   * becomes the selected vertex (so its segment pill shows).
+   */
+  addNodeNear(world: Vec2, tolMm: number): boolean {
+    const item = this.selectedItem();
+    if (!item || item.kind !== 'polygon' || item.points.length < 3) return false;
+    const near = nearestOnRing(item.points, world);
+    if (!near || near.dist > tolMm) return false;
+    return this.insertPolygonNode(item.id, near.index, near.point);
+  }
+
+  /** "Add node" button: insert a node at the midpoint of the polygon's longest edge. */
+  addNodeLongestEdge(): void {
+    const item = this.selectedItem();
+    if (!item || item.kind !== 'polygon' || item.points.length < 3) return;
+    const pts = item.points;
+    let best = 0;
+    let bestLen = -1;
+    for (let i = 0; i < pts.length; i++) {
+      const len = dist(pts[i], pts[(i + 1) % pts.length]);
+      if (len > bestLen + 1e-9) {
+        bestLen = len;
+        best = i;
+      }
+    }
+    const a = pts[best];
+    const b = pts[(best + 1) % pts.length];
+    this.insertPolygonNode(item.id, best, { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+  }
+
+  /** Remove the polygon node at `index` (never drops below 3 nodes); one undo step. */
+  private removePolygonNode(itemId: string, index: number): boolean {
+    const item = findItem(this.doc, itemId);
+    if (!item || item.kind !== 'polygon' || item.points.length <= 3) return false;
+    if (index < 0 || index >= item.points.length) return false;
+    this.vertexSel = null;
+    this.lastTap = null;
+    this.hist.commit((dr) => {
+      const it = findItem(dr, itemId);
+      if (!it || it.kind !== 'polygon' || it.points.length <= 3) return;
+      it.points.splice(index, 1);
+    });
+    this.afterCommit(false);
+    return true;
+  }
+
+  /** Insert a node after the edge pts[edgeIndex] → pts[edgeIndex + 1] as one undo step. */
+  private insertPolygonNode(itemId: string, edgeIndex: number, p: Vec2): boolean {
+    let newIndex = -1;
+    this.hist.commit((dr) => {
+      const it = findItem(dr, itemId);
+      if (!it || it.kind !== 'polygon' || it.points.length < 3) return;
+      const n = it.points.length;
+      const i = ((edgeIndex % n) + n) % n;
+      it.points.splice(i + 1, 0, { x: p.x, y: p.y });
+      // a triangle that gains a node is no longer the equilateral Triangle tool shape
+      if (it.points.length > 3) delete it.equi;
+      newIndex = i + 1;
+    });
+    if (newIndex < 0) return false;
+    this.lastTap = null;
+    this.vertexSel = { itemId, index: newIndex };
+    this.afterCommit(false);
+    return true;
+  }
+
+  /** Set the colour on every selected shape. */
+  setItemColor(hex: string): void {
+    const items = this.selectedItems();
+    if (!items.length || !/^#[0-9a-fA-F]{6}$/.test(hex)) return;
+    this.hist.begin();
+    for (const it of items) it.color = hex;
     this.draw();
+    this.refreshLive();
+  }
+
+  // ---- z-order
+
+  /** Send all selected shapes to the back, keeping their relative order. */
+  sendToBack(): void {
+    this.reorderSelection(false);
+  }
+
+  /** Bring all selected shapes to the front, keeping their relative order. */
+  bringToFront(): void {
+    this.reorderSelection(true);
+  }
+
+  private reorderSelection(toFront: boolean): void {
+    if (!this.selection.size) return;
+    const cur = this.doc.items.map((i) => i.id);
+    const picked = cur.filter((id) => this.selection.has(id));
+    const rest = cur.filter((id) => !this.selection.has(id));
+    if (!picked.length) return;
+    const next = toFront ? [...rest, ...picked] : [...picked, ...rest];
+    if (next.every((id, i) => id === cur[i])) return;
+    this.hist.commit((dr) => {
+      const pos = new Map(next.map((id, i) => [id, i]));
+      dr.items = dr.items.slice().sort((a, b) => (pos.get(a.id) ?? 0) - (pos.get(b.id) ?? 0));
+    });
+    this.save();
+    this.updateHistButtons();
+    this.updatePanel(false);
+    this.draw();
+  }
+
+  /** Group geometry (multi-selection): move the whole selection or scale it evenly. */
+  editSelectionGeo(field: 'x' | 'y' | 'w' | 'h', raw: number): number {
+    const items = this.selectedItems();
+    const b = this.selectionBBox();
+    if (!items.length || !b || !Number.isFinite(raw)) return raw;
+    this.hist.begin();
+    let out = raw;
+    if (field === 'x') {
+      const dx = raw - b.minX;
+      for (const it of items) moveItem(it, dx, 0);
+      out = raw;
+    } else if (field === 'y') {
+      const dy = raw - b.minY;
+      for (const it of items) moveItem(it, 0, dy);
+      out = raw;
+    } else if (field === 'w') {
+      if (b.w > 1e-6) {
+        const k = clamp(Math.max(0.1, raw) / b.w, 0.01, 100);
+        const anchor = { x: b.minX, y: b.minY };
+        for (const it of items) scaleItem(it, anchor, k);
+      }
+      out = this.selectionBBox()?.w ?? raw;
+    } else {
+      if (b.h > 1e-6) {
+        const k = clamp(Math.max(0.1, raw) / b.h, 0.01, 100);
+        const anchor = { x: b.minX, y: b.minY };
+        for (const it of items) scaleItem(it, anchor, k);
+      }
+      out = this.selectionBBox()?.h ?? raw;
+    }
+    this.draw();
+    this.refreshLive();
+    return out;
   }
 
   // ---- geometry inspector
@@ -1138,10 +1517,16 @@ export class App {
       const b = itemBBox(item);
       moveItem(item, 0, raw - (item.kind === 'polygon' ? b.minY : b.cy));
     } else if (field === 'w' && item.kind === 'polygon') {
-      resizePolygon(item, Math.max(0.1, raw), itemBBox(item).h);
+      const b = itemBBox(item);
+      const w = Math.max(0.1, raw);
+      const h = this.aspectLocked && b.w > 1e-6 ? (b.h * w) / b.w : b.h;
+      resizePolygon(item, w, h);
       out = itemBBox(item).w;
     } else if (field === 'h' && item.kind === 'polygon') {
-      resizePolygon(item, itemBBox(item).w, Math.max(0.1, raw));
+      const b = itemBBox(item);
+      const h = Math.max(0.1, raw);
+      const w = this.aspectLocked && b.h > 1e-6 ? (b.w * h) / b.h : b.w;
+      resizePolygon(item, w, h);
       out = itemBBox(item).h;
     } else if (field === 'rot' && item.kind !== 'circle') {
       const c = itemCenter(item);
@@ -1810,12 +2195,24 @@ export class App {
     return hs;
   }
 
+  private getGroupHandles(items: Item[]): Handle[] {
+    const b = unionBBox(items);
+    return [
+      { kind: 'scale', p: { x: b.minX, y: b.minY }, index: 0, corner: 'sw' },
+      { kind: 'scale', p: { x: b.maxX, y: b.minY }, index: 0, corner: 'se' },
+      { kind: 'scale', p: { x: b.maxX, y: b.maxY }, index: 0, corner: 'ne' },
+      { kind: 'scale', p: { x: b.minX, y: b.maxY }, index: 0, corner: 'nw' },
+      { kind: 'rotate', p: { x: b.cx, y: b.maxY + ROTATE_OFFSET_PX / this.view.scale }, index: 0 },
+    ];
+  }
+
   private handleAt(screen: Vec2): Handle | null {
-    const item = this.selectedItem();
-    if (!item) return null;
+    const items = this.selectedItems();
+    if (!items.length) return null;
+    const hs = items.length > 1 ? this.getGroupHandles(items) : this.getHandles(items[0]);
     let best: Handle | null = null;
     let bestScore = Infinity;
-    for (const hd of this.getHandles(item)) {
+    for (const hd of hs) {
       const s = this.view.toScreen(hd.p.x, hd.p.y);
       const d = Math.hypot(screen.x - s.x, screen.y - s.y);
       const reach = hd.kind === 'rotate' ? 15 : hd.kind === 'vertex' || hd.kind === 'radius' ? 13 : 12;
@@ -1829,13 +2226,15 @@ export class App {
     return best;
   }
 
-  private beginMoveGesture(itemId: string, gb: GestureBase): void {
-    const item = findItem(this.doc, itemId);
-    if (!item) return;
+  private beginMoveGesture(leadId: string, gb: GestureBase): void {
+    const items = this.selectedItems();
+    if (!items.length) return;
+    const lead = items.find((i) => i.id === leadId) ?? items[0];
+    if (!lead) return;
     this.hist.begin();
-    const base = structuredClone(item);
-    // grabbed point: the item's point of interest nearest to the pointer
-    const pois = movePois(base);
+    const bases: MoveBase[] = items.map((it) => ({ id: it.id, item: structuredClone(it) }));
+    // grabbed point: the grabbed item's point of interest nearest to the pointer
+    const pois = movePois(lead);
     let grabIndex = -1;
     let bestD = this.snapRadius();
     for (let i = 0; i < pois.length; i++) {
@@ -1845,13 +2244,67 @@ export class App {
         grabIndex = i;
       }
     }
-    this.gesture = { type: 'move', pid: gb.pid, downScreen: gb.downScreen, downWorld: gb.downWorld, itemId, base, grabIndex };
+    this.gesture = {
+      type: 'move',
+      pid: gb.pid,
+      downScreen: gb.downScreen,
+      downWorld: gb.downWorld,
+      leadId: lead.id,
+      bases,
+      grabIndex,
+    };
     this.draw();
   }
 
   private beginHandleGesture(hd: Handle, gb: GestureBase): void {
-    const item = this.selectedItem();
-    if (!item) return;
+    const items = this.selectedItems();
+    if (!items.length) return;
+    if (items.length > 1) {
+      const gbBox = unionBBox(items);
+      const bases: MoveBase[] = items.map((it) => ({ id: it.id, item: structuredClone(it) }));
+      if (hd.kind === 'scale') {
+        const key = hd.corner ?? 'se';
+        const anchor: Vec2 =
+          key === 'sw'
+            ? { x: gbBox.maxX, y: gbBox.maxY }
+            : key === 'se'
+              ? { x: gbBox.minX, y: gbBox.maxY }
+              : key === 'ne'
+                ? { x: gbBox.minX, y: gbBox.minY }
+                : { x: gbBox.maxX, y: gbBox.minY };
+        const corner: Vec2 = {
+          x: key === 'sw' || key === 'nw' ? gbBox.minX : gbBox.maxX,
+          y: key === 'sw' || key === 'se' ? gbBox.minY : gbBox.maxY,
+        };
+        this.hist.begin();
+        this.gesture = {
+          type: 'scaleGroup',
+          pid: gb.pid,
+          downScreen: gb.downScreen,
+          downWorld: gb.downWorld,
+          bases,
+          anchor,
+          corner,
+          cornerKey: key,
+        };
+      } else {
+        const pivot = { x: gbBox.cx, y: gbBox.cy };
+        const startAngle = deg(Math.atan2(gb.downWorld.y - pivot.y, gb.downWorld.x - pivot.x));
+        this.hist.begin();
+        this.gesture = {
+          type: 'rotateGroup',
+          pid: gb.pid,
+          downScreen: gb.downScreen,
+          downWorld: gb.downWorld,
+          bases,
+          pivot,
+          startAngle,
+        };
+      }
+      this.draw();
+      return;
+    }
+    const item = items[0];
     const b = itemBBox(item);
     if (hd.kind === 'vertex') {
       this.vertexSel = null;
@@ -1889,8 +2342,17 @@ export class App {
     this.draw();
   }
 
+  private clearLongPress(): void {
+    if (this.longPressTimer) {
+      window.clearTimeout(this.longPressTimer);
+      this.longPressTimer = 0;
+    }
+  }
+
   private onPointerDown(e: PointerEvent): void {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
+    this.blurPanelField();
+    this.clearLongPress();
     const s = this.localPoint(e);
     this.hoverScreen = s;
     this.hoverWorld = this.view.toWorld(s.x, s.y);
@@ -1910,15 +2372,50 @@ export class App {
       this.dragMoved = false;
       const gb: GestureBase = { pid: e.pointerId, downScreen: s, downWorld: this.hoverWorld };
       if (this.section === 'draw' && this.tool === 'select' && !this.draft) {
-        const hd = this.selectedId ? this.handleAt(s) : null;
+        // Ctrl/⌘-drag draws a selection box; a Ctrl/⌘-tap on a shape toggles just that shape
+        if (e.ctrlKey || e.metaKey) {
+          this.snapShown = null;
+          this.lastTap = null;
+          this.gesture = { type: 'marquee', ...gb };
+          return;
+        }
+        const hd = this.selectedItems().length ? this.handleAt(s) : null;
         if (hd) {
+          // a vertex tap keeps the previous tap so a double-tap on it can remove the node
+          if (hd.kind !== 'vertex') this.lastTap = null;
           this.beginHandleGesture(hd, gb);
           return;
         }
         const item = this.itemAtWorld(this.hoverWorld);
         if (item) {
-          if (this.selectedId !== item.id) this.selectItem(item.id);
+          // Shift-click toggles membership and does not start a move
+          if (e.shiftKey) {
+            this.toggleSelectItem(item.id);
+            this.gesture = null;
+            return;
+          }
+          const prev = { ids: [...this.selection], primary: this._selectedId };
+          if (!this.selection.has(item.id)) this.selectItem(item.id);
           this.beginMoveGesture(item.id, gb);
+          // Touch: press-and-hold toggles this shape in/out of the selection (no drag)
+          if (e.pointerType === 'touch') {
+            this.longPressTimer = window.setTimeout(() => {
+              this.longPressTimer = 0;
+              if (this.dragMoved || !this.gesture || this.gesture.type !== 'move') return;
+              const mg = this.gesture;
+              // discard any sub-threshold finger jitter so the hold never moves the shapes
+              for (const b of mg.bases) {
+                const it = findItem(this.doc, b.id);
+                if (it) it.points = b.item.points.map((q) => ({ ...q }));
+              }
+              this.hist.end(); // nothing moved during the hold
+              this.gesture = null;
+              this.snapShown = null;
+              this.lastTap = null;
+              this.restoreSelection(prev.ids, prev.primary);
+              this.toggleSelectItem(item.id);
+            }, 480);
+          }
           return;
         }
       }
@@ -1928,7 +2425,10 @@ export class App {
 
     // second pointer -> pinch
     if (this.gesture) {
-      if (this.gesture.type === 'pan' || this.gesture.type === 'pinch') this.gesture = null;
+      if (this.gesture.type === 'marquee') {
+        this.gesture = null;
+        this.draw();
+      } else if (this.gesture.type === 'pan' || this.gesture.type === 'pinch') this.gesture = null;
       else this.endDragGesture();
     }
     const [a, b] = [...this.pointers.values()];
@@ -1973,7 +2473,11 @@ export class App {
       return;
     }
     if (g.pid !== e.pointerId) return;
-    if (Math.hypot(s.x - g.downScreen.x, s.y - g.downScreen.y) > DRAG_PX) this.dragMoved = true;
+    if (Math.hypot(s.x - g.downScreen.x, s.y - g.downScreen.y) > DRAG_PX) {
+      this.dragMoved = true;
+      this.clearLongPress();
+      this.lastTap = null;
+    }
 
     if (g.type === 'pan') {
       if (!this.dragMoved) return;
@@ -1985,20 +2489,28 @@ export class App {
       return;
     }
 
+    if (g.type === 'marquee') {
+      // just redraw the selection box + live touched-shape count; selection changes on release
+      if (this.dragMoved) this.draw();
+      return;
+    }
+
     const w = this.hoverWorld;
     if (g.type === 'move') {
-      const item = findItem(this.doc, g.itemId);
-      if (!item) return;
       const raw = sub(w, g.downWorld);
-      // every point of interest of the moving shape can catch corners, centres
+      // every point of interest of every moving shape can catch corners, centres
       // and edges of the rest of the drawing (the grabbed point also catches the mm grid)
       const snapRes = this.snapEnabled
-        ? snapMove(this.doc, g.base, raw, this.snapRadius(), g.grabIndex, true)
+        ? snapMoveMany(this.doc, g.bases.map((b) => b.item), raw, this.snapRadius(), g.leadId, g.grabIndex, true)
         : { delta: raw, snap: null };
       this.snapShown = snapRes.snap;
-      const m = structuredClone(g.base);
-      moveItem(m, snapRes.delta.x, snapRes.delta.y);
-      item.points = m.points;
+      for (const b of g.bases) {
+        const item = findItem(this.doc, b.id);
+        if (!item) continue;
+        const m = structuredClone(b.item);
+        moveItem(m, snapRes.delta.x, snapRes.delta.y);
+        item.points = m.points;
+      }
     } else if (g.type === 'vertex') {
       const item = findItem(this.doc, g.itemId);
       if (!item || !item.points[g.index]) return;
@@ -2052,12 +2564,42 @@ export class App {
       item.points = m.points;
       item.rotation = m.rotation;
       this.snapShown = null;
+    } else if (g.type === 'scaleGroup') {
+      const baseV = sub(g.corner, g.anchor);
+      const curV = sub(w, g.anchor);
+      const denom = Math.max(1e-6, baseV.x * baseV.x + baseV.y * baseV.y);
+      const k = clamp((curV.x * baseV.x + curV.y * baseV.y) / denom, 0.02, 100);
+      for (const b of g.bases) {
+        const item = findItem(this.doc, b.id);
+        if (!item) continue;
+        const m = structuredClone(b.item);
+        scaleItem(m, g.anchor, k);
+        item.points = m.points;
+        if (m.radius !== undefined) item.radius = m.radius;
+        if (m.fontSize !== undefined) item.fontSize = m.fontSize;
+        if (m.tracking !== undefined) item.tracking = m.tracking;
+      }
+      this.snapShown = null;
+    } else if (g.type === 'rotateGroup') {
+      const a = deg(Math.atan2(w.y - g.pivot.y, w.x - g.pivot.x));
+      let delta = a - g.startAngle;
+      if (this.snapEnabled) delta = Math.round(delta / 15) * 15;
+      for (const b of g.bases) {
+        const item = findItem(this.doc, b.id);
+        if (!item) continue;
+        const m = structuredClone(b.item);
+        rotateItem(m, g.pivot, delta);
+        item.points = m.points;
+        item.rotation = m.rotation;
+      }
+      this.snapShown = null;
     }
     this.draw();
     this.refreshLive();
   }
 
   private onPointerUp(e: PointerEvent): void {
+    this.clearLongPress();
     const had = this.pointers.has(e.pointerId);
     this.pointers.delete(e.pointerId);
     const g = this.gesture;
@@ -2076,17 +2618,102 @@ export class App {
     }
     const wasTap = !this.dragMoved && this.pointers.size === 0 && had;
     const drag = g;
-    this.endDragGesture();
-    if (wasTap && drag.type === 'vertex') {
-      const item = findItem(this.doc, drag.itemId);
-      if (item && item.kind === 'polygon') {
-        this.vertexSel = { itemId: drag.itemId, index: drag.index };
+    if (drag.type === 'marquee') {
+      const rel = this.localPoint(e);
+      const endWorld = this.view.toWorld(rel.x, rel.y);
+      this.hoverScreen = rel;
+      this.hoverWorld = endWorld;
+      const rect = wasTap ? null : bboxOf([drag.downWorld, endWorld]);
+      this.gesture = null;
+      this.snapShown = null;
+      if (wasTap) {
+        this.lastTap = null;
+        // Ctrl/⌘-tap: toggle the shape under the pointer, or clear on empty sheet as before
+        const item = this.itemAtWorld(drag.downWorld);
+        if (item) this.toggleSelectItem(item.id);
+        else this.onTap(drag.downWorld, drag.downScreen);
+      } else if (rect) {
+        this.selectInMarquee(rect);
+      } else {
         this.draw();
       }
+      return;
+    }
+    this.endDragGesture();
+    if (wasTap && drag.type === 'vertex') {
+      this.registerVertexTap(drag.itemId, drag.index, drag.downScreen, e.pointerType);
+    } else if (wasTap && drag.type === 'move') {
+      // a plain tap on a member of a multi-selection collapses to that shape
+      if (this.selection.size > 1) this.selectItem(drag.leadId);
+      this.registerShapeTap(drag.downWorld, drag.downScreen, e.pointerType);
     }
   }
 
+  /**
+   * A tap on a shape (no drag). Two quick taps at (nearly) the same spot add a
+   * node to the selected polygon at the nearest edge — mouse double-click and
+   * touch double-tap both arrive here.
+   */
+  private registerShapeTap(world: Vec2, screen: Vec2, pointerType: string): void {
+    if (this.section !== 'draw' || this.tool !== 'select' || this.editor || this.draft) {
+      this.lastTap = null;
+      return;
+    }
+    const now = performance.now();
+    const prev = this.lastTap;
+    const touch = pointerType === 'touch';
+    const windowMs = touch ? 450 : 500;
+    const reachPx = touch ? 26 : 20;
+    if (prev && prev.kind === 'shape' && now - prev.t <= windowMs && Math.hypot(screen.x - prev.screen.x, screen.y - prev.screen.y) <= reachPx) {
+      this.lastTap = null;
+      // generous reach: touch fingers cover the edge
+      this.addNodeNear(world, (touch ? 22 : 12) / this.view.scale);
+      return;
+    }
+    this.lastTap = { t: now, screen: { x: screen.x, y: screen.y }, kind: 'shape' };
+  }
+
+  /**
+   * A tap on a polygon vertex handle. One tap shows the vertex + pill; two
+   * quick taps on the same vertex remove it — unless only 3 nodes are left.
+   */
+  private registerVertexTap(itemId: string, index: number, screen: Vec2, pointerType: string): void {
+    const item = findItem(this.doc, itemId);
+    if (!item || item.kind !== 'polygon' || item.points.length < 3) {
+      this.lastTap = null;
+      return;
+    }
+    const now = performance.now();
+    const prev = this.lastTap;
+    const touch = pointerType === 'touch';
+    const windowMs = touch ? 450 : 500;
+    const reachPx = touch ? 26 : 20;
+    if (
+      prev &&
+      prev.kind === 'vertex' &&
+      prev.itemId === itemId &&
+      prev.index === index &&
+      now - prev.t <= windowMs &&
+      Math.hypot(screen.x - prev.screen.x, screen.y - prev.screen.y) <= reachPx
+    ) {
+      this.lastTap = null;
+      if (item.points.length > 3) {
+        this.removePolygonNode(itemId, index);
+      } else {
+        toast('A polygon needs at least 3 nodes', 'info');
+        this.vertexSel = { itemId, index };
+        this.draw();
+      }
+      return;
+    }
+    this.lastTap = { t: now, screen: { x: screen.x, y: screen.y }, kind: 'vertex', itemId, index };
+    this.vertexSel = { itemId, index };
+    this.draw();
+  }
+
   private onPointerCancel(e: PointerEvent): void {
+    this.clearLongPress();
+    this.lastTap = null;
     this.pointers.delete(e.pointerId);
     const g = this.gesture;
     if (!g) return;
@@ -2094,13 +2721,22 @@ export class App {
       if (this.pointers.size === 0) this.gesture = null;
       return;
     }
+    if (g.type === 'marquee') {
+      if (this.pointers.size === 0) {
+        this.gesture = null;
+        this.snapShown = null;
+        this.draw();
+      }
+      return;
+    }
     this.endDragGesture();
   }
 
   private onTap(world: Vec2, screen: Vec2): void {
+    this.lastTap = null;
     if (this.section === 'draw') {
       if (this.tool === 'select') {
-        if (this.selectedId || this.vertexSel) {
+        if (this.selectedId || this.vertexSel || this.selection.size) {
           this.selectedId = null;
           this.vertexSel = null;
           this.updatePanel(true);
@@ -2180,6 +2816,9 @@ export class App {
       } else if (k === 'd') {
         e.preventDefault();
         this.duplicateSelected();
+      } else if (k === 'a') {
+        e.preventDefault();
+        this.selectAllItems();
       }
       return;
     }
@@ -2209,15 +2848,14 @@ export class App {
     else if (k === 'l') this.setTool('line');
     else if (k === 't') this.setTool('text');
     else if (k.startsWith('arrow')) {
-      const item = this.selectedItem();
-      if (!item || this.tool !== 'select') return;
+      const items = this.selectedItems();
+      if (!items.length || this.tool !== 'select') return;
       e.preventDefault();
       const step = e.shiftKey ? 10 : 1;
       const dx = k === 'arrowleft' ? -step : k === 'arrowright' ? step : 0;
       const dy = k === 'arrowdown' ? -step : k === 'arrowup' ? step : 0;
       this.hist.commit((dr) => {
-        const it = dr.items.find((i) => i.id === item.id);
-        if (it) moveItem(it, dx, dy);
+        for (const it of dr.items) if (this.selection.has(it.id)) moveItem(it, dx, dy);
       });
       this.save();
       this.updateHistButtons();
@@ -2282,7 +2920,7 @@ export class App {
     this.openAddSelectedDialog(item);
   }
 
-  /** One row of an "Add … as" / export chooser (title + explanation + icon). */
+  /** One row of an Add / export chooser (title + explanation + icon). */
   private addMenuRow(
     icon: 'star' | 'frame' | 'shapes' | 'grid' | 'download',
     title: string,
@@ -2308,7 +2946,7 @@ export class App {
         this.addEntries(item.id, ['pattern', 'outline']),
       ),
     );
-    openDialog({ title: `Add ${item.name} as`, body });
+    openDialog({ title: `Add ${item.name}`, body });
   }
 
   private openAddTextDialog(item: Item): void {
@@ -2320,7 +2958,7 @@ export class App {
         this.addEntries(item.id, ['fill', 'outline']),
       ),
     );
-    openDialog({ title: `Add ${item.name} as`, body });
+    openDialog({ title: `Add ${item.name}`, body });
   }
 
   /** Select a shape from the Layout canvas or the row names: updates panel, highlight and "Add selected". */
@@ -2363,6 +3001,76 @@ export class App {
     toast(`${item.name} · ${allowed.map((op) => OP_LABEL[op]).join(' + ')} added`, 'ok');
   }
 
+  /** "Add All" in the Add from drawing dialog: opens a chooser for Fills, Outlines or Both. */
+  openAddAllDialog(): void {
+    if (!this.doc.items.length) return;
+    const body = h('div', 'menulist');
+    body.append(
+      this.addMenuRow('grid', 'Fills (patterns)', 'Pattern for every woven shape, Fill for fillable text — no outlines', () =>
+        this.addAllFromDrawing('fills'),
+      ),
+      this.addMenuRow('frame', 'Outlines', 'One Outline per shape (lines stay Line) — no fills', () =>
+        this.addAllFromDrawing('outlines'),
+      ),
+      this.addMenuRow(
+        'shapes',
+        'Both',
+        'Shape by shape: its fill/pattern first, then its outline — then the next shape',
+        () => this.addAllFromDrawing('both'),
+      ),
+    );
+    openDialog({ title: 'Add all shapes', body });
+  }
+
+  /** The fill-flavoured op for a shape (Pattern for woven shapes, Fill for fillable text), or null. */
+  private fillOpOf(item: Item): Op | null {
+    if (item.kind === 'line') return null;
+    if (item.kind === 'text') return opAllowed(item, 'fill') ? 'fill' : null;
+    return item.pattern && opAllowed(item, 'pattern') ? 'pattern' : null;
+  }
+
+  /**
+   * Add every drawing shape in name order as one undoable step:
+   *   fills    – just each shape's Pattern / Fill (shapes without one are skipped)
+   *   outlines – just each shape's Outline (a line as Line)
+   *   both     – per shape: fill/pattern first, then its outline, then the next shape
+   */
+  addAllFromDrawing(choice: 'fills' | 'outlines' | 'both'): void {
+    const entries: Entry[] = [];
+    const mk = (item: Item, op: Op): Entry => ({
+      id: newId(),
+      itemId: item.id,
+      op,
+      power: this.lastSettings.power,
+      speed: this.lastSettings.speed,
+      passes: op === 'pattern' ? 1 : this.lastSettings.passes,
+    });
+    for (const item of itemsByName(this.doc.items)) {
+      const fillOp = this.fillOpOf(item);
+      const outlineOp: Op = item.kind === 'line' ? 'line' : 'outline';
+      if (choice === 'fills') {
+        if (fillOp) entries.push(mk(item, fillOp));
+      } else if (choice === 'outlines') {
+        entries.push(mk(item, outlineOp));
+      } else {
+        if (fillOp) entries.push(mk(item, fillOp));
+        entries.push(mk(item, outlineOp));
+      }
+    }
+    if (!entries.length) {
+      toast(choice === 'fills' ? 'Nothing to fill — no patterned shapes or fillable text' : 'Nothing to add', 'info');
+      return;
+    }
+    this.hist.commit((dr) => {
+      dr.layout.push(...entries);
+    });
+    this.save();
+    this.updateHistButtons();
+    this.updatePanel(false);
+    this.draw();
+    toast(`Added ${entries.length} row${entries.length === 1 ? '' : 's'} from the drawing`, 'ok');
+  }
+
   /** Insert a Pause row at the end of the layout list — drag it between pieces. Needs 2+ job rows. */
   addPauseToLayout(): void {
     if (this.layoutEntryCount() < 2) return;
@@ -2389,7 +3097,7 @@ export class App {
         return false;
       });
     });
-    this.layoutSelection.clear();
+    this.clearLayoutSelection();
     this.save();
     this.updateHistButtons();
     this.updatePanel(false);
@@ -2408,17 +3116,40 @@ export class App {
     this.draw();
   }
 
-  toggleEntrySelected(id: string): void {
+  /**
+   * Checkbox click on a layout job row. Plain click toggles just that row and
+   * makes it the anchor; Shift-click ticks every job row from the anchor to
+   * this row (inclusive) without unticking anything.
+   */
+  toggleEntrySelected(id: string, range = false): void {
+    const rows = this.doc.layout.filter((e): e is Entry => e.op !== 'pause');
+    const idx = rows.findIndex((e) => e.id === id);
+    if (idx < 0) return;
+    if (range) {
+      const anchor = this.layoutAnchorId ? rows.findIndex((e) => e.id === this.layoutAnchorId) : -1;
+      if (anchor >= 0) {
+        const [a, b] = anchor <= idx ? [anchor, idx] : [idx, anchor];
+        for (let i = a; i <= b; i++) this.layoutSelection.add(rows[i].id);
+        return;
+      }
+    }
+    this.layoutAnchorId = id;
     if (this.layoutSelection.has(id)) this.layoutSelection.delete(id);
     else this.layoutSelection.add(id);
   }
 
   selectAllEntries(): void {
+    this.layoutAnchorId = null;
     for (const e of this.doc.layout) if (e.op !== 'pause') this.layoutSelection.add(e.id);
   }
 
   clearEntrySelection(): void {
+    this.clearLayoutSelection();
+  }
+
+  private clearLayoutSelection(): void {
     this.layoutSelection.clear();
+    this.layoutAnchorId = null;
   }
 
   editEntry(entryId: string, field: 'power' | 'speed' | 'passes', raw: number): number {
@@ -3062,9 +3793,12 @@ export class App {
     }
     if (this.draft) this.drawDraft(ctx);
     if (this.section === 'draw' && this.tool === 'select' && !this.draft) {
-      const it = this.selectedItem();
-      if (it) this.drawSelection(ctx, it);
+      const sel = this.selectedItems();
+      if (sel.length === 1) this.drawSelection(ctx, sel[0]);
+      else if (sel.length > 1) this.drawMultiSelection(ctx, sel);
     }
+    const marquee = this.marqueeRect();
+    if (marquee) this.drawMarqueeBox(ctx, marquee);
     if (this.snapShown && this.snapShown.kind !== 'grid') this.drawSnap(ctx, this.snapShown.p);
     this.drawHead(ctx);
     ctx.restore();
@@ -3072,6 +3806,7 @@ export class App {
     if (this.snapShown && this.snapShown.kind !== 'grid' && this.snapShown.label) {
       this.drawSnapLabel(ctx, this.snapShown);
     }
+    if (marquee) this.drawMarqueeTag(ctx, marquee);
     this.zoomLabel.textContent = `${Math.round(v.scale * 100)}%`;
     this.updateOverlay();
   }
@@ -3632,6 +4367,111 @@ export class App {
     ctx.restore();
   }
 
+  /** Multi-selection chrome: faint dashed boxes on members + one group box with scale corners & rotate knob. */
+  private drawMultiSelection(ctx: CanvasRenderingContext2D, items: Item[]): void {
+    const px = (n: number): number => n / this.view.scale;
+    const gb = unionBBox(items);
+    ctx.save();
+    // member boxes
+    ctx.strokeStyle = 'rgba(207, 90, 30, 0.32)';
+    ctx.lineWidth = px(1);
+    ctx.setLineDash([px(4), px(4)]);
+    for (const it of items) {
+      const b = itemBBox(it);
+      ctx.strokeRect(b.minX, b.minY, b.w, b.h);
+    }
+    ctx.setLineDash([]);
+    // group box
+    ctx.strokeStyle = 'rgba(207, 90, 30, 0.65)';
+    ctx.lineWidth = px(1.3);
+    ctx.strokeRect(gb.minX, gb.minY, gb.w, gb.h);
+    const hs = this.getGroupHandles(items);
+    const knob = hs.find((x) => x.kind === 'rotate');
+    if (knob) {
+      ctx.strokeStyle = 'rgba(207, 90, 30, 0.5)';
+      ctx.lineWidth = px(1.1);
+      ctx.beginPath();
+      ctx.moveTo(gb.cx, gb.maxY + px(3));
+      ctx.lineTo(knob.p.x, knob.p.y - px(9));
+      ctx.stroke();
+    }
+    for (const hd of hs) {
+      if (hd.kind === 'scale') {
+        const s = px(9);
+        ctx.beginPath();
+        ctx.roundRect(hd.p.x - s / 2, hd.p.y - s / 2, s, s, px(2.6));
+        ctx.fillStyle = PAPER;
+        ctx.fill();
+        ctx.strokeStyle = ACCENT;
+        ctx.lineWidth = px(1.5);
+        ctx.stroke();
+      } else if (hd.kind === 'rotate') {
+        ctx.beginPath();
+        ctx.arc(hd.p.x, hd.p.y, px(8), 0, Math.PI * 2);
+        ctx.fillStyle = PAPER;
+        ctx.fill();
+        ctx.strokeStyle = ACCENT;
+        ctx.lineWidth = px(1.6);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(hd.p.x, hd.p.y, px(3.6), rad(-50), rad(200), false);
+        ctx.strokeStyle = ACCENT;
+        ctx.lineWidth = px(1.5);
+        ctx.stroke();
+        const tipA = rad(200);
+        const tip = { x: hd.p.x + Math.cos(tipA) * px(3.6), y: hd.p.y + Math.sin(tipA) * px(3.6) };
+        ctx.beginPath();
+        ctx.moveTo(tip.x, tip.y);
+        ctx.lineTo(tip.x - px(3.4), tip.y + px(0.6));
+        ctx.moveTo(tip.x, tip.y);
+        ctx.lineTo(tip.x + px(0.4), tip.y + px(3.4));
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  /** Ctrl-drag selection box, drawn in world space so it hugs the sheet while zooming. */
+  private drawMarqueeBox(ctx: CanvasRenderingContext2D, r: BBox): void {
+    const px = (n: number): number => n / this.view.scale;
+    ctx.save();
+    ctx.fillStyle = 'rgba(207, 90, 30, 0.08)';
+    ctx.fillRect(r.minX, r.minY, r.w, r.h);
+    ctx.strokeStyle = 'rgba(207, 90, 30, 0.9)';
+    ctx.lineWidth = px(1.4);
+    ctx.setLineDash([px(5), px(4)]);
+    ctx.strokeRect(r.minX, r.minY, r.w, r.h);
+    ctx.restore();
+  }
+
+  /** Small screen-space count chip at the top-left of the selection box. */
+  private drawMarqueeTag(ctx: CanvasRenderingContext2D, r: BBox): void {
+    const n = itemsTouchingRect(this.doc, r).length;
+    const text = n === 0 ? 'No shapes touched' : `${n} shape${n === 1 ? '' : 's'} touched`;
+    const s = this.view.toScreen(r.minX, r.maxY);
+    const cw = this.canvas.clientWidth;
+    const ch = this.canvas.clientHeight;
+    ctx.save();
+    ctx.font = '600 11px system-ui, -apple-system, sans-serif';
+    const bw = ctx.measureText(text).width + 14;
+    const bh = 19;
+    const x = clamp(s.x, 6, Math.max(6, cw - bw - 6));
+    let y = s.y - bh - 6;
+    if (y < 6) y = Math.min(ch - bh - 6, s.y + 6);
+    ctx.fillStyle = 'rgba(255, 253, 249, 0.96)';
+    ctx.strokeStyle = 'rgba(207, 90, 30, 0.45)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(x, y, bw, bh, 6);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#9c3f0f';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, x + 7, y + bh / 2 + 0.5);
+    ctx.restore();
+  }
+
   private drawSnap(ctx: CanvasRenderingContext2D, p: Vec2): void {
     const px = (n: number): number => n / this.view.scale;
     const s = px(5.5);
@@ -3858,6 +4698,27 @@ export class App {
           const c = item.points[0];
           const r = item.radius ?? 1;
           ghosts.push({ text: `R ${fmtNum(r, 1)} mm`, world: { x: c.x + r, y: c.y }, dy: -22 });
+        }
+      } else if (g.type === 'rotateGroup') {
+        const b = this.selectionBBox();
+        if (b) {
+          const fb = g.bases[0]?.item;
+          const fn = g.bases[0] ? findItem(this.doc, g.bases[0].id) : null;
+          const delta = fb && fn && fb.kind !== 'circle' ? normDeg(fn.rotation - fb.rotation) : null;
+          ghosts.push({
+            text: delta !== null ? `Δ ${fmtNum(delta, 1)}° · ${g.bases.length} shapes` : `${g.bases.length} shapes`,
+            world: { x: b.cx, y: b.maxY + ROTATE_OFFSET_PX / v.scale },
+            dy: -18,
+          });
+        }
+      } else if (g.type === 'scaleGroup') {
+        const b = this.selectionBBox();
+        if (b) {
+          ghosts.push({
+            text: `${fmtNum(b.w, 1)} × ${fmtNum(b.h, 1)} mm · ${g.bases.length} shapes`,
+            world: { x: b.cx, y: b.maxY },
+            dy: -20,
+          });
         }
       }
     }

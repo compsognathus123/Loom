@@ -236,6 +236,26 @@ export function distToRing(p: Vec2, ring: Ring): number {
   return best;
 }
 
+export interface RingHit {
+  /** edge index i runs pts[i] → pts[(i + 1) % n] */
+  index: number;
+  /** 0..1 along that edge */
+  t: number;
+  point: Vec2;
+  dist: number;
+}
+
+/** Closest point on a closed ring to p, with the edge it lies on. */
+export function nearestOnRing(pts: Vec2[], p: Vec2): RingHit | null {
+  if (pts.length < 2) return null;
+  let best: RingHit | null = null;
+  for (let i = 0; i < pts.length; i++) {
+    const d = distPointSegment(p, pts[i], pts[(i + 1) % pts.length]);
+    if (!best || d.d < best.dist) best = { index: i, t: d.t, point: d.point, dist: d.d };
+  }
+  return best;
+}
+
 /**
  * Offset a closed ring. Positive d grows it. The vertex order and the start
  * vertex are preserved, so arc-length walks (and patterns) never flip.

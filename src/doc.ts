@@ -64,7 +64,7 @@ export function findEntry(doc: Doc, id: string): Entry | undefined {
 }
 
 export function defaultPattern(): Pattern {
-  return { n: 90, t: 37, float: false, phase: 0, margin: 0, style: 'envelope' };
+  return { n: 90, t: 37, float: false, phase: 0, margin: 0, style: 'classic' };
 }
 
 export function canFill(item: Item): boolean {
@@ -206,6 +206,84 @@ function distToRingLocal(p: Vec2, ring: Ring): number {
   return best;
 }
 
+/** Does the line segment a→b touch or cross the axis-aligned rectangle? (Liang–Barsky) */
+function segmentTouchesRect(a: Vec2, b: Vec2, r: BBox): boolean {
+  let t0 = 0;
+  let t1 = 1;
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const p = [-dx, dx, -dy, dy];
+  const q = [a.x - r.minX, r.maxX - a.x, a.y - r.minY, r.maxY - a.y];
+  for (let i = 0; i < 4; i++) {
+    if (Math.abs(p[i]) < 1e-12) {
+      if (q[i] < 0) return false;
+    } else {
+      const t = q[i] / p[i];
+      if (p[i] < 0) {
+        if (t > t1) return false;
+        if (t > t0) t0 = t;
+      } else {
+        if (t < t0) return false;
+        if (t < t1) t1 = t;
+      }
+    }
+  }
+  return t0 <= t1;
+}
+
+/**
+ * Does the item's geometry touch or overlap an axis-aligned rectangle?
+ * Circles are tested exactly (not merely by their bounding box), polygons and
+ * lines against their edges and vertices, text against its text frame.
+ */
+export function itemTouchesRect(item: Item, r: BBox): boolean {
+  const b = itemBBox(item);
+  if (b.maxX < r.minX || b.minX > r.maxX || b.maxY < r.minY || b.minY > r.maxY) return false;
+  if (item.kind === 'circle') {
+    const c = item.points[0] ?? { x: 0, y: 0 };
+    const rr = Math.max(0.5, item.radius ?? 1);
+    // distance from the centre to the closest point of the rectangle
+    const dx = Math.max(r.minX - c.x, 0, c.x - r.maxX);
+    const dy = Math.max(r.minY - c.y, 0, c.y - r.maxY);
+    return dx * dx + dy * dy <= rr * rr + 1e-9;
+  }
+  if (item.kind === 'text') return true; // the text frame overlaps (bbox test above)
+  const pts = item.points;
+  if (item.kind === 'line') {
+    return pts.length >= 2 ? segmentTouchesRect(pts[0], pts[1], r) : false;
+  }
+  if (pts.length < 2) return false;
+  // any vertex inside the rectangle
+  if (pts.some((p) => p.x >= r.minX && p.x <= r.maxX && p.y >= r.minY && p.y <= r.maxY)) return true;
+  // the rectangle lies entirely inside the polygon (no vertex inside, no edge crossing)
+  if (pts.length >= 3 && pointInRing({ x: r.cx, y: r.cy }, pts)) return true;
+  // any edge touching or crossing the rectangle
+  for (let i = 0; i < pts.length; i++) {
+    if (segmentTouchesRect(pts[i], pts[(i + 1) % pts.length], r)) return true;
+  }
+  return false;
+}
+
+/** Every item in document (z) order whose geometry touches the rectangle. */
+export function itemsTouchingRect(doc: Doc, r: BBox): Item[] {
+  return doc.items.filter((it) => itemTouchesRect(it, r));
+}
+
+/**
+ * Items sorted by name in natural order ("Circle 2" before "Circle 10",
+ * case-insensitive); equal names keep their drawing order. Used by the
+ * "Add from drawing" list and by Add All so rows are added in the same order.
+ */
+export function itemsByName(items: Item[]): Item[] {
+  return items
+    .map((item, i) => ({ item, i }))
+    .sort((a, b) => {
+      const c = a.item.name.localeCompare(b.item.name, 'en', { numeric: true, sensitivity: 'base' });
+      return c !== 0 ? c : a.i - b.i;
+    })
+    .map((x) => x.item);
+}
+
 // ---------------------------------------------------------------- patterns
 
 const cache = new Map<string, { sig: string; segs: Seg[] }>();
@@ -247,7 +325,7 @@ export function demoDoc(): Doc {
       points: [{ x: 266, y: 236 }],
       radius: 112,
       rotation: 0,
-      pattern: { n: 121, t: 2, float: false, phase: 0, margin: 0, style: 'envelope' },
+      pattern: { n: 121, t: 2, float: false, phase: 0, margin: 0, style: 'classic' },
     },
     {
       id: 'demo-poly',
@@ -261,7 +339,7 @@ export function demoDoc(): Doc {
         { x: 52, y: 170 },
       ],
       rotation: 0,
-      pattern: { n: 84, t: 31, float: false, phase: 0, margin: 0, style: 'envelope' },
+      pattern: { n: 84, t: 31, float: false, phase: 0, margin: 0, style: 'classic' },
     },
   ];
   doc.counters = { polygon: 1, circle: 1, line: 0, text: 0 };

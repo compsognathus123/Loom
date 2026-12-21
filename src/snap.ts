@@ -25,6 +25,8 @@ export interface SnapResult {
 export interface SnapOptions {
   /** skip this item completely */
   excludeItemId?: string;
+  /** skip several items completely (multi-item move) */
+  excludeItemIds?: ReadonlySet<string>;
   /** skip edge candidates of this item only (while dragging one of its vertices) */
   excludeEdgesOf?: string;
   /** skip a single corner candidate (the vertex currently being dragged) */
@@ -82,7 +84,7 @@ export function findSnap(doc: Doc, p: Vec2, radiusMm: number, opts: SnapOptions 
   };
 
   for (const item of doc.items) {
-    if (item.id === opts.excludeItemId) continue;
+    if (item.id === opts.excludeItemId || opts.excludeItemIds?.has(item.id)) continue;
     const bb = itemBBox(item);
     // cheap reject: nothing on this item can be closer than its distance to the bbox
     const dx = Math.max(bb.minX - p.x, 0, p.x - bb.maxX);
@@ -238,26 +240,50 @@ export function snapMove(
   grabIndex: number,
   grid: boolean,
 ): MoveSnapResult {
-  const pois = movePois(item);
+  return snapMoveMany(doc, [item], rawDelta, radiusMm, item.id, grabIndex, grid);
+}
+
+/**
+ * Catching for moving a whole selection: every point of interest of every
+ * moving item (corners, centres, quadrants, edge midpoints) is tested against
+ * the stationary drawing. `grabItemId` + `grabIndex` identify the grabbed
+ * point (it gets priority and may settle on the mm grid). Points of interest
+ * always beat "On edge" catches.
+ */
+export function snapMoveMany(
+  doc: Doc,
+  items: Item[],
+  rawDelta: Vec2,
+  radiusMm: number,
+  grabItemId: string | null,
+  grabIndex: number,
+  grid: boolean,
+): MoveSnapResult {
+  const exclude = new Set(items.map((it) => it.id));
   type Best = { delta: Vec2; snap: SnapResult; score: number };
   let bestPoi: Best | null = null;
   let bestEdge: Best | null = null;
-  for (let i = 0; i < pois.length; i++) {
-    const poi = pois[i];
-    const isGrab = i === grabIndex;
-    const moved = { x: poi.p.x + rawDelta.x, y: poi.p.y + rawDelta.y };
-    // points of interest and edges first; the mm grid is only a fallback
-    const snap = findSnap(doc, moved, radiusMm, { excludeItemId: item.id, grid: false });
-    if (!snap) continue;
-    const corr = sub(snap.p, moved);
-    const d = len(corr);
-    if (d > radiusMm) continue;
-    const score = d / (poi.weight * (isGrab ? 1.6 : 1));
-    const cand: Best = { delta: add(rawDelta, corr), snap, score };
-    if (snap.kind === 'edge') {
-      if (!bestEdge || score < bestEdge.score) bestEdge = cand;
-    } else if (!bestPoi || score < bestPoi.score) {
-      bestPoi = cand;
+  let anchor: Vec2 | null = null;
+  for (const item of items) {
+    const pois = movePois(item);
+    for (let i = 0; i < pois.length; i++) {
+      const poi = pois[i];
+      const isGrab = item.id === grabItemId && i === grabIndex;
+      if (isGrab) anchor = poi.p;
+      const moved = { x: poi.p.x + rawDelta.x, y: poi.p.y + rawDelta.y };
+      // points of interest and edges first; the mm grid is only a fallback
+      const snap = findSnap(doc, moved, radiusMm, { excludeItemIds: exclude, grid: false });
+      if (!snap) continue;
+      const corr = sub(snap.p, moved);
+      const d = len(corr);
+      if (d > radiusMm) continue;
+      const score = d / (poi.weight * (isGrab ? 1.6 : 1));
+      const cand: Best = { delta: add(rawDelta, corr), snap, score };
+      if (snap.kind === 'edge') {
+        if (!bestEdge || score < bestEdge.score) bestEdge = cand;
+      } else if (!bestPoi || score < bestPoi.score) {
+        bestPoi = cand;
+      }
     }
   }
   // Points of interest (corners, centres, midpoints — text box edge centres included) always
@@ -267,10 +293,9 @@ export function snapMove(
 
   // nothing caught: settle on whole millimetres (the grabbed point, or the move itself)
   if (!grid) return { delta: rawDelta, snap: null };
-  const anchor = grabIndex >= 0 ? pois[grabIndex] : null;
   if (anchor) {
-    const mx = anchor.p.x + rawDelta.x;
-    const my = anchor.p.y + rawDelta.y;
+    const mx = anchor.x + rawDelta.x;
+    const my = anchor.y + rawDelta.y;
     return { delta: { x: rawDelta.x + (Math.round(mx) - mx), y: rawDelta.y + (Math.round(my) - my) }, snap: null };
   }
   return { delta: { x: Math.round(rawDelta.x), y: Math.round(rawDelta.y) }, snap: null };
