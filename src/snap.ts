@@ -10,6 +10,7 @@ export type SnapKind =
   | 'edge'
   | 'origin'
   | 'sheet'
+  | 'ghost'
   | 'grid';
 
 export interface SnapResult {

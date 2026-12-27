@@ -164,6 +164,136 @@ select {
   gap: 6px;
 }
 
+/* ================================================================ sheet bar */
+
+.sheetbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 12px 5px 14px;
+  background: #f2ecdf;
+  border-bottom: 1px solid var(--line);
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  z-index: 19;
+}
+.sheetbar::-webkit-scrollbar {
+  display: none;
+}
+.sheettab {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  min-width: 0;
+}
+.sheettab .sheetbtn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  padding: 5px 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  border-radius: 8px;
+  white-space: nowrap;
+  min-width: 0;
+}
+.sheettab .sheetbtn:hover {
+  color: var(--ink);
+  background: #eae2d4;
+}
+.sheettab.on {
+  background: var(--paper);
+  border-color: var(--line);
+  box-shadow: var(--shadow-sm);
+}
+.sheettab.on .sheetbtn {
+  color: var(--ink);
+  padding-right: 5px;
+}
+.sheettab.on .sheetbtn:hover {
+  background: transparent;
+}
+.sheetname {
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sheetcount {
+  font-style: normal;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--muted);
+  background: #ece4d6;
+  border-radius: 999px;
+  padding: 1px 6px;
+  line-height: 1.35;
+}
+.sheettab.on .sheetcount {
+  background: var(--accent-soft);
+  color: var(--accent-deep);
+}
+.sheetx {
+  appearance: none;
+  flex: 0 0 auto;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  margin: 0 4px 0 -2px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.sheetx:hover {
+  background: #f0d9cd;
+  color: #a2401a;
+}
+.sheetadd {
+  appearance: none;
+  flex: 0 0 auto;
+  width: 27px;
+  height: 27px;
+  border-radius: 8px;
+  border: 1px dashed #d2c5ae;
+  background: transparent;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  margin-left: 2px;
+}
+.sheetadd:hover {
+  border-color: var(--accent);
+  color: var(--accent-deep);
+  background: #fbf5ec;
+}
+.renamedlg {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: min(320px, 76vw);
+}
+.renamedlg .num.text {
+  width: 100%;
+  box-sizing: border-box;
+}
+
 .iconbtn {
   appearance: none;
   width: 34px;
@@ -307,8 +437,13 @@ canvas#view {
   border-left: 1px solid var(--line);
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 20px 18px 48px;
+  padding: 20px 18px 0;
   z-index: 10;
+  display: flex;
+  flex-direction: column;
+}
+.panel > * {
+  flex: 0 0 auto;
 }
 
 /* ================================================================ palette */
@@ -531,6 +666,27 @@ canvas#view {
   gap: 6px;
   margin-top: 10px;
 }
+.pop-check {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+}
+.pop-check[hidden] {
+  display: none;
+}
+.pop-check input {
+  margin: 0;
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
 .pop-actions #pop-flip {
   margin-right: auto;
 }
@@ -565,22 +721,6 @@ canvas#view {
   display: flex;
   gap: 4px;
   flex: 0 0 auto;
-}
-
-.hintbar {
-  position: absolute;
-  left: 14px;
-  bottom: 14px;
-  max-width: min(52%, 430px);
-  padding: 7px 12px;
-  border-radius: 10px;
-  background: rgba(255, 253, 249, 0.86);
-  border: 1px solid var(--line);
-  color: var(--muted);
-  font-size: 11.5px;
-  pointer-events: none;
-  backdrop-filter: blur(6px);
-  z-index: 5;
 }
 
 .zoom {
@@ -1793,6 +1933,73 @@ input.color::-moz-color-swatch {
   box-shadow: var(--shadow-lg);
   animation: modal-in 0.16s ease-out;
 }
+.modal.wide {
+  width: min(600px, 100%);
+}
+
+/* How to use: panel footer button — gravitates to the bottom, scrolls with the content + guide dialog */
+.panel-help {
+  margin-top: auto;
+  padding: 12px 0 16px;
+  border-top: 1px dashed var(--line);
+}
+.help-btn {
+  color: var(--muted);
+  font-weight: 600;
+}
+.help-btn:hover {
+  color: var(--ink);
+}
+.help {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.help-lead {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+.help .seg.helptabs {
+  align-self: flex-start;
+}
+.help-body {
+  display: flex;
+  flex-direction: column;
+  gap: 15px;
+}
+.help-intro {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--ink);
+}
+.help-block h3 {
+  margin: 0 0 6px;
+  font-family: var(--font-display);
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: 0;
+  color: var(--ink);
+}
+.help-block ul {
+  margin: 0;
+  padding: 0 0 0 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.help-block li {
+  font-size: 13px;
+  line-height: 1.48;
+  color: var(--ink-2);
+}
+.help-block li b {
+  color: var(--ink);
+  font-weight: 650;
+}
 .modal h2 {
   margin: 0 0 10px;
   font-family: var(--font-display);
@@ -2010,6 +2217,12 @@ input.color::-moz-color-swatch {
     width: 32px;
     height: 32px;
   }
+  .sheetbar {
+    padding: 4px 8px;
+  }
+  .sheetname {
+    max-width: 130px;
+  }
 
   .main {
     flex-direction: column;
@@ -2025,8 +2238,11 @@ input.color::-moz-color-swatch {
     border-left: 0;
     border-top: 1px solid var(--line);
     border-radius: 18px 18px 0 0;
-    padding: 12px 14px calc(24px + env(safe-area-inset-bottom));
+    padding: 12px 14px 0;
     box-shadow: 0 -8px 24px rgba(84, 66, 40, 0.08);
+  }
+  .panel .panel-help {
+    padding-bottom: calc(14px + env(safe-area-inset-bottom));
   }
   .panel::before {
     content: "";
@@ -2059,9 +2275,6 @@ input.color::-moz-color-swatch {
   .palette .toolfly {
     left: -5px;
     top: calc(100% + 8px);
-  }
-  .hintbar {
-    display: none;
   }
   .zoom {
     right: 8px;

@@ -10,6 +10,7 @@ import {
   nearestOnRing,
   normDeg,
   polar,
+  polygonGhosts,
   rad,
   ringCentroid,
   rotateAround,
@@ -18,16 +19,16 @@ import {
   shapePreview,
   signedArea,
   sub,
+  type GhostPoint,
 } from './geometry';
 import {
   OP_LABEL,
   baseAngle,
   baseSide,
   canFill,
-  cloneDoc,
+  cloneProject,
   defaultPattern,
   demoDoc,
-  docsEqual,
   findItem,
   hitItemBody,
   isEqui,
@@ -41,12 +42,17 @@ import {
   moveItem,
   newDoc,
   newId,
+  newProject as blankProject,
   opAllowed,
   paletteColor,
   patternSegments,
+  projectFromDoc,
+  projectsEqual,
   resizePolygon,
   rotateItem,
   sanitizeDoc,
+  sanitizePattern,
+  sanitizeProject,
   scaleItem,
 } from './doc';
 import { drawingSvg, jobSvg } from './svg';
@@ -80,8 +86,9 @@ import {
 import { CancelledError, GrblController, type MachineStatus } from './machine/grbl';
 import { SimulatorTransport } from './machine/simulator';
 import { WebSerialTransport, webSerialAvailable, type Transport } from './machine/transport';
-import type { Doc, Entry, Item, Op, PauseItem, Section, TextAlign, TextStyle, Tool, Vec2, WeaveStyle } from './types';
+import type { Doc, Entry, Item, Op, Pattern, PauseItem, Project, Section, Sheet, TextAlign, TextStyle, Tool, Vec2, WeaveStyle } from './types';
 import { addDialogBody, renderPanel } from './ui/panels';
+import { helpDialogBody } from './ui/help';
 import {
   button,
   fmtNum,
@@ -92,7 +99,7 @@ import {
   openDialog,
   toast,
 } from './ui/dom';
-import { iconSvg } from './ui/icons';
+  import { iconSvg, type IconName } from './ui/icons';
 
 export type GeoField =
   | 'x'
@@ -112,7 +119,10 @@ export type GeoField =
 export type PatternField = 'n' | 't' | 'rotate' | 'margin';
 
 const STORAGE_KEY = 'loom.doc.v1';
+const PROJECT_KEY = 'loom.project.v2';
 const SETTINGS_KEY = 'loom.laserSettings.v1';
+const PATTERN_KEY = 'loom.pattern.v1';
+const PROPOSE_KEY = 'loom.proposeNext.v1';
 const ASPECT_KEY = 'loom.aspectLock.v1';
 const PAPER = '#fffdf9';
 const DESK = '#efe8db';
@@ -270,7 +280,7 @@ function ledClass(state: string): string {
 
 export class App {
   readonly view = new Viewport();
-  readonly hist: UndoHistory<Doc>;
+  readonly hist: UndoHistory<Project>;
   grbl: GrblController | null = null;
 
   section: Section = 'draw';
@@ -295,6 +305,9 @@ export class App {
   readonly layoutSelection = new Set<string>();
   /** Last layout row ticked without Shift — the anchor for Shift-click range selection. */
   private layoutAnchorId: string | null = null;
+  /** Active sheet of the project. Kept outside undo history so Ctrl+Z never switches tabs. */
+  activeSheetId: string | null = null;
+  private sheetBarEl!: HTMLElement;
   goMode = false;
   /** "Set cursor position" armed: the next sheet tap only moves the software cursor. */
   cursorMode = false;
@@ -310,7 +323,6 @@ export class App {
   private ctx!: CanvasRenderingContext2D;
   private stage!: HTMLElement;
   private panel!: HTMLElement;
-  private hintEl!: HTMLElement;
   private zoomLabel!: HTMLElement;
   private paletteEl!: HTMLElement;
   private btnUndo!: HTMLButtonElement;
@@ -324,6 +336,10 @@ export class App {
   private popover!: HTMLElement;
   private popI1!: HTMLInputElement;
   private popL1!: HTMLElement;
+  private popProposeRow!: HTMLElement;
+  private popPropose!: HTMLInputElement;
+  /** "Propose next point" (tick-box in the pill editor): show ghost corners while drawing a polygon. */
+  ghostPropose = false;
   private popL2!: HTMLElement;
   private popI2!: HTMLInputElement;
   private draftbar!: HTMLElement;
@@ -363,6 +379,8 @@ export class App {
   private viewDirty = false;
 
   private lastSettings = { power: 30, speed: 3000, passes: 1 };
+  /** Last string pattern the user edited — new shapes start with it (remembered across sessions). */
+  private lastPattern: Pattern = defaultPattern();
   private job: JobState = { phase: 'idle', title: '', done: 0, total: 0, started: 0 };
   private pieceWaiter: { resolve: () => void; reject: (e: Error) => void } | null = null;
   private jobRaf = 0;
@@ -375,10 +393,39 @@ export class App {
   private textPathCache = new WeakMap<TextLayout, { fill: Path2D; stroke: Path2D }>();
 
   constructor() {
-    this.hist = new UndoHistory<Doc>(this.loadDoc(), cloneDoc, docsEqual);
+    const stored = this.loadStoredProject();
+    this.hist = new UndoHistory<Project>(stored.project, cloneProject, projectsEqual);
+    this.activeSheetId =
+      stored.active && stored.project.sheets.some((s) => s.id === stored.active)
+        ? stored.active
+        : stored.project.sheets[0].id;
     this.lastSettings = this.loadLaserSettings();
+    this.lastPattern = this.loadLastPattern();
     try {
       this.aspectLocked = localStorage.getItem(ASPECT_KEY) === '1';
+      this.ghostPropose = localStorage.getItem(PROPOSE_KEY) === '1';
+    } catch {
+      /* storage may be blocked */
+    }
+  }
+
+  /** Last edited string pattern (remembered for new shapes). */
+  private loadLastPattern(): Pattern {
+    try {
+      const raw: unknown = JSON.parse(localStorage.getItem(PATTERN_KEY) ?? 'null');
+      const p = sanitizePattern(raw);
+      if (p) return p;
+    } catch {
+      /* storage unavailable or corrupt */
+    }
+    return defaultPattern();
+  }
+
+  /** Remember the edited string pattern so new shapes start with it. */
+  private rememberPattern(p: Pattern): void {
+    this.lastPattern = { ...p };
+    try {
+      localStorage.setItem(PATTERN_KEY, JSON.stringify(this.lastPattern));
     } catch {
       /* storage may be blocked */
     }
@@ -410,9 +457,23 @@ export class App {
     }
   }
 
-  /** The current document (history present). Always access through this getter. */
-  get doc(): Doc {
+  /** The whole project in history (all sheets). */
+  get project(): Project {
     return this.hist.present;
+  }
+
+  private sheetOf(p: Project): Sheet {
+    return p.sheets.find((s) => s.id === this.activeSheetId) ?? p.sheets[0];
+  }
+
+  /** The sheet currently shown / edited. */
+  activeSheet(): Sheet {
+    return this.sheetOf(this.hist.present);
+  }
+
+  /** The active sheet's document (history present). Always access through this getter. */
+  get doc(): Doc {
+    return this.activeSheet().doc;
   }
 
   // ================================================================ init
@@ -424,7 +485,7 @@ export class App {
     this.ctx = ctx;
     this.stage = byId('stage');
     this.panel = byId('panel');
-    this.hintEl = byId('hint');
+    this.sheetBarEl = byId('sheetbar');
     this.zoomLabel = byId('zoom-label');
     this.paletteEl = byId('palette');
     this.btnUndo = byId<HTMLButtonElement>('btn-undo');
@@ -446,6 +507,8 @@ export class App {
     this.popL1 = byId('pop-l1');
     this.popL2 = byId('pop-l2');
     this.popI2 = byId<HTMLInputElement>('pop-i2');
+    this.popProposeRow = byId('pop-propose-row');
+    this.popPropose = byId<HTMLInputElement>('pop-propose');
     this.draftbar = byId('draftbar');
     this.draftText = byId('draft-text');
     this.draftUndoBtn = byId<HTMLButtonElement>('draft-undo');
@@ -554,6 +617,16 @@ export class App {
     byId('pop-apply').addEventListener('click', () => this.applyEditor());
     byId('pop-cancel').addEventListener('click', () => this.cancelEditor());
     byId('pop-flip').addEventListener('click', () => this.toggleEditorSide());
+    // tick-box in the pill editor: ghost corners are opt-in, the choice is remembered
+    this.popPropose.addEventListener('change', () => {
+      this.ghostPropose = this.popPropose.checked;
+      try {
+        localStorage.setItem(PROPOSE_KEY, this.ghostPropose ? '1' : '0');
+      } catch {
+        /* storage may be blocked */
+      }
+      this.draw();
+    });
 
     this.draftUndoBtn.addEventListener('click', () => this.draftUndoPoint());
     this.draftFinishBtn.addEventListener('click', () => this.draftFinish());
@@ -711,17 +784,31 @@ export class App {
 
   // ================================================================ history & persistence
 
-  private loadDoc(): Doc {
+  private loadStoredProject(): { project: Project; active: string | null } {
     try {
-      const raw = localStorage.getItem(STORAGE_KEY);
+      const raw = localStorage.getItem(PROJECT_KEY);
       if (raw) {
-        const d = sanitizeDoc(JSON.parse(raw));
-        if (d) return d;
+        const parsed: unknown = JSON.parse(raw);
+        const project = sanitizeProject(parsed);
+        if (project) {
+          const act = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>).active : null;
+          return { project, active: typeof act === 'string' ? act : null };
+        }
       }
     } catch {
       /* storage unavailable or corrupt */
     }
-    return newDoc();
+    // older single-sheet autosave: open it as a one-sheet project
+    try {
+      const old = localStorage.getItem(STORAGE_KEY);
+      if (old) {
+        const d = sanitizeDoc(JSON.parse(old));
+        if (d) return { project: projectFromDoc(d), active: null };
+      }
+    } catch {
+      /* storage unavailable or corrupt */
+    }
+    return { project: blankProject(), active: null };
   }
 
   private save(): void {
@@ -732,7 +819,10 @@ export class App {
   private saveNow(): void {
     window.clearTimeout(this.saveTimer);
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(this.hist.present));
+      localStorage.setItem(
+        PROJECT_KEY,
+        JSON.stringify({ ...this.hist.present, active: this.activeSheet()?.id ?? null }),
+      );
     } catch {
       /* storage may be full or blocked */
     }
@@ -771,6 +861,7 @@ export class App {
   }
 
   private afterHistory(): void {
+    this.ensureActiveSheet();
     this.sanitizeSelection();
     this.save();
     this.updateHistButtons();
@@ -779,6 +870,7 @@ export class App {
   }
 
   private afterCommit(resetScroll = false): void {
+    this.ensureActiveSheet();
     this.sanitizeSelection();
     this.save();
     this.updateHistButtons();
@@ -825,6 +917,7 @@ export class App {
     const prevSection = this.panelSection;
     const st = this.panel.scrollTop;
     this.liveHooks = [];
+    this.renderSheetBar();
     this.panel.replaceChildren(...renderPanel(this));
     this.panelSection = this.section;
     this.panel.scrollTop = resetScroll || prevSection !== this.section ? 0 : st;
@@ -851,7 +944,6 @@ export class App {
     }
     const snapBtn = document.getElementById('btn-snap');
     if (snapBtn) snapBtn.classList.toggle('on', this.snapEnabled);
-    this.hintEl.textContent = this.hintText();
     this.updateHistButtons();
   }
 
@@ -867,41 +959,6 @@ export class App {
     this.toolflyOpen = false;
     const fly = document.getElementById('toolfly');
     if (fly) fly.hidden = true;
-  }
-
-  private hintText(): string {
-    const d = this.draft;
-    if (this.section === 'draw') {
-      if (this.tool === 'polygon') {
-        return d ? 'Tap to add a point · tap the first point to close' : 'Tap to place the first point';
-      }
-      if (this.tool === 'circle') return d ? 'Tap to set the radius' : 'Tap to place the centre';
-      if (this.tool === 'line') {
-        return d ? 'Tap the end point' : 'Tap to place the first point';
-      }
-      if (this.tool === 'text') return 'Tap the sheet to place text — then type in the inspector';
-      if (this.tool === 'square' || this.tool === 'rect' || this.tool === 'triangle') {
-        if (d && d.kind === 'shape') {
-          return d.shape === 'triangle'
-            ? 'Tap the other base corner'
-            : d.shape === 'square'
-              ? 'Tap to set the square’s size'
-              : 'Tap the opposite corner';
-        }
-        return this.tool === 'triangle' ? 'Tap to place the first base corner' : 'Tap to place the first corner';
-      }
-      return 'Drag to move · Ctrl-drag a box to multi-select · Ctrl/Shift-click or long-press to toggle · drag empty space to pan';
-    }
-    if (this.section === 'layout') {
-      return this.layoutEntryCount()
-        ? 'Drag the grip to reorder · tick rows to set them together'
-        : 'Add shapes and patterns to compose the job';
-    }
-    return this.cursorMode
-      ? 'Tap the sheet where the real laser head is right now'
-      : this.goMode
-        ? 'Tap the sheet to send the laser head there'
-        : 'Jog · Zero here sets sheet 0, 0 · plot';
   }
 
   setSection(s: Section): void {
@@ -1056,47 +1113,291 @@ export class App {
     this.updatePanel(false);
   }
 
+  // ================================================================ sheets
+
+  /** Commit a change to the active sheet's document as one undo step. */
+  private commitSheet(fn: (dr: Doc) => void): void {
+    this.hist.commit((p) => fn(this.sheetOf(p).doc));
+  }
+
+  private ensureActiveSheet(): void {
+    const p = this.hist.present;
+    if (!p.sheets.some((s) => s.id === this.activeSheetId)) this.activeSheetId = p.sheets[0].id;
+  }
+
+  /** Reset per-sheet UI state and redraw everything after the active sheet changed. */
+  private afterSheetChange(): void {
+    this.ensureActiveSheet();
+    this.draft = null;
+    this.snapShown = null;
+    this.vertexSel = null;
+    this.lastTap = null;
+    this.goMode = false;
+    this.cursorMode = false;
+    this.setSelection([]);
+    this.clearLayoutSelection();
+    this.updateHistButtons();
+    this.updatePanel(true);
+    this.updateChrome();
+    this.draw();
+  }
+
+  /** Switch to another sheet (blocked while a plot is running). */
+  selectSheet(id: string): void {
+    if (id === this.activeSheetId) return;
+    if (!this.hist.present.sheets.some((s) => s.id === id)) return;
+    if (this.isBusy()) {
+      toast('A plot is running — stop it before switching sheets', 'info');
+      return;
+    }
+    if (this.editor) this.applyEditor();
+    this.hist.end();
+    this.activeSheetId = id;
+    this.afterSheetChange();
+    this.save();
+  }
+
+  /** Add a new empty sheet (same work area) and switch to it. */
+  addSheet(): void {
+    if (this.isBusy()) {
+      toast('A plot is running — stop it before adding a sheet', 'info');
+      return;
+    }
+    if (this.editor) this.applyEditor();
+    this.draft = null;
+    this.hist.end();
+    const size = { ...this.doc.sheet };
+    const p0 = this.hist.present;
+    let n = p0.seq;
+    while (p0.sheets.some((s) => s.name === `Sheet ${n}`)) n++;
+    const name = `Sheet ${n}`;
+    const made: { sheet: Sheet | null } = { sheet: null };
+    this.hist.commit((p) => {
+      const doc = newDoc();
+      doc.sheet = { w: size.w, h: size.h };
+      const sh: Sheet = { id: newId(), name, doc };
+      made.sheet = sh;
+      p.seq = Math.max(p.seq, n) + 1;
+      p.sheets.push(sh);
+    });
+    const created = made.sheet;
+    if (!created) return;
+    this.activeSheetId = created.id;
+    this.afterSheetChange();
+    this.save();
+    toast(`Added ${name} — this sheet is empty`, 'ok');
+  }
+
+  /** Copy a sheet (drawing + layout) and switch to the copy. */
+  duplicateSheet(id: string): void {
+    if (this.isBusy()) {
+      toast('A plot is running — stop it before duplicating a sheet', 'info');
+      return;
+    }
+    const src = this.hist.present.sheets.find((s) => s.id === id);
+    if (!src) return;
+    if (this.editor) this.applyEditor();
+    this.draft = null;
+    this.hist.end();
+    const names = new Set(this.hist.present.sheets.map((s) => s.name));
+    let copyName = `${src.name} copy`.slice(0, 40);
+    for (let k = 2; names.has(copyName); k++) copyName = `${src.name} copy ${k}`.slice(0, 40);
+    const made: { sheet: Sheet | null } = { sheet: null };
+    this.hist.commit((p) => {
+      const at = p.sheets.findIndex((s) => s.id === id);
+      const orig = p.sheets[at];
+      if (!orig) return;
+      const copy: Sheet = { id: newId(), name: copyName, doc: structuredClone(orig.doc) };
+      made.sheet = copy;
+      p.sheets.splice(at + 1, 0, copy);
+    });
+    const copy = made.sheet;
+    if (!copy) return;
+    this.activeSheetId = copy.id;
+    this.afterSheetChange();
+    this.save();
+    toast(`Duplicated as ${copy.name} — Undo removes it`, 'ok');
+  }
+
+  /** Remove a sheet (a project keeps at least one). Undo brings it back. */
+  removeSheet(id: string): void {
+    if (this.isBusy()) {
+      toast('A plot is running — stop it before removing a sheet', 'info');
+      return;
+    }
+    const p = this.hist.present;
+    if (p.sheets.length <= 1) {
+      toast('A project keeps at least one sheet', 'info');
+      return;
+    }
+    const idx = p.sheets.findIndex((s) => s.id === id);
+    if (idx < 0) return;
+    if (this.editor) this.applyEditor();
+    this.draft = null;
+    this.hist.end();
+    const name = p.sheets[idx].name;
+    this.hist.commit((d) => {
+      d.sheets = d.sheets.filter((s) => s.id !== id);
+    });
+    if (id === this.activeSheetId) {
+      const rest = this.hist.present.sheets;
+      this.activeSheetId = rest[Math.min(idx, rest.length - 1)].id;
+    }
+    this.afterSheetChange();
+    this.save();
+    toast(`Removed ${name} — Undo brings it back`, 'ok');
+  }
+
+  /** Rename a sheet (one undo step). Blank names are ignored. */
+  renameSheet(id: string, raw: string): boolean {
+    const name = raw.replace(/\s+/g, ' ').trim().slice(0, 40);
+    const cur = this.hist.present.sheets.find((s) => s.id === id);
+    if (!cur || !name) return false;
+    if (cur.name !== name) {
+      this.hist.commit((p) => {
+        const s = p.sheets.find((x) => x.id === id);
+        if (s) s.name = name;
+      });
+      this.save();
+      this.updateHistButtons();
+      this.updatePanel(false);
+    }
+    return true;
+  }
+
+  /** Small dialog to rename a sheet (project menu + double-click on a sheet tab). */
+  openRenameSheetDialog(id: string): void {
+    const sh = this.hist.present.sheets.find((s) => s.id === id);
+    if (!sh) return;
+    const body = h('div', 'renamedlg');
+    const inp = h('input', 'num text');
+    inp.type = 'text';
+    inp.value = sh.name;
+    inp.maxLength = 40;
+    inp.dataset.sheetname = '';
+    inp.setAttribute('aria-label', 'Sheet name');
+    const actions = this.dialogActions(
+      button('Cancel', { cls: 'ghost' }),
+      button('Save', { cls: 'primary', onClick: () => this.renameSheet(id, inp.value) }),
+    );
+    inp.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        actions.querySelector<HTMLButtonElement>('button.primary')?.click();
+      }
+    });
+    body.append(inp, actions);
+    openDialog({ title: 'Rename sheet', body });
+    inp.focus();
+    inp.select();
+  }
+
+  /** Start over: one empty sheet on the current work area (Undo brings the project back). */
+  newProject(): void {
+    if (this.isBusy()) {
+      toast('A plot is running — stop it first', 'info');
+      return;
+    }
+    if (this.editor) this.cancelEditor();
+    this.draft = null;
+    this.tool = 'select';
+    const size = { ...this.doc.sheet };
+    const p = blankProject();
+    p.sheets[0].doc.sheet = size;
+    this.hist.replace(p);
+    this.activeSheetId = p.sheets[0].id;
+    this.saveNow();
+    this.fitView();
+    this.updateHistButtons();
+    this.updatePanel(true);
+    this.updateChrome();
+    this.draw();
+    toast('New project — one empty sheet', 'ok');
+  }
+
+  /** Sheet tabs under the top bar: click to switch, double-click to rename, × deletes, + adds. */
+  private renderSheetBar(): void {
+    const bar = this.sheetBarEl;
+    if (!bar) return;
+    const p = this.hist.present;
+    const active = this.activeSheet();
+    const frag = document.createDocumentFragment();
+    for (const sh of p.sheets) {
+      const on = sh.id === active.id;
+      const tab = h('div', `sheettab${on ? ' on' : ''}`);
+      tab.dataset.sheetId = sh.id;
+      const btn = h('button', 'sheetbtn');
+      btn.type = 'button';
+      btn.setAttribute('role', 'tab');
+      btn.setAttribute('aria-selected', on ? 'true' : 'false');
+      btn.dataset.sheet = sh.id;
+      btn.title = on ? 'Double-click to rename' : `Switch to ${sh.name}`;
+      btn.append(h('span', 'sheetname', sh.name));
+      const n = sh.doc.items.length;
+      if (n > 0) btn.append(h('em', 'sheetcount', String(n)));
+      btn.addEventListener('click', () => this.selectSheet(sh.id));
+      btn.addEventListener('dblclick', () => this.openRenameSheetDialog(sh.id));
+      tab.append(btn);
+      if (on && p.sheets.length > 1) {
+        const x = h('button', 'sheetx');
+        x.type = 'button';
+        x.title = `Delete ${sh.name}`;
+        x.setAttribute('aria-label', `Delete ${sh.name}`);
+        x.innerHTML = iconSvg('x', 13);
+        x.addEventListener('click', () => this.removeSheet(sh.id));
+        tab.append(x);
+      }
+      frag.append(tab);
+    }
+    const add = h('button', 'sheetadd');
+    add.type = 'button';
+    add.title = 'Add sheet';
+    add.setAttribute('aria-label', 'Add sheet');
+    add.dataset.addsheet = '';
+    add.innerHTML = iconSvg('plus', 16);
+    add.addEventListener('click', () => this.addSheet());
+    frag.append(add);
+    bar.replaceChildren(frag);
+    const onTab = bar.querySelector<HTMLElement>('.sheettab.on');
+    if (onTab) onTab.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+  }
+
   // ================================================================ document commands (draw)
 
   loadExample(): void {
+    if (this.isBusy()) {
+      toast('A plot is running — stop it first', 'info');
+      return;
+    }
     if (this.editor) this.cancelEditor();
     this.draft = null;
     this.tool = 'select';
-    this.selectedId = null;
+    this.setSelection([]);
     this.vertexSel = null;
     this.clearLayoutSelection();
-    this.hist.replace(demoDoc());
+    const size = { ...this.doc.sheet };
+    const ex = demoDoc();
+    ex.sheet = size;
+    this.commitSheet((dr) => {
+      // replace this sheet's drawing + layout with the example (other sheets stay)
+      dr.sheet = ex.sheet;
+      dr.items = ex.items;
+      dr.layout = ex.layout;
+      dr.counters = ex.counters;
+    });
     this.saveNow();
     this.fitView();
+    this.updateHistButtons();
     this.updatePanel(true);
     this.draw();
     toast('Example loaded — Undo brings your sheet back', 'ok');
-  }
-
-  newSheet(): void {
-    if (this.editor) this.cancelEditor();
-    this.draft = null;
-    this.tool = 'select';
-    this.selectedId = null;
-    this.vertexSel = null;
-    this.clearLayoutSelection();
-    this.hist.replace(newDoc());
-    this.saveNow();
-    this.fitView();
-    this.updatePanel(true);
-    this.draw();
   }
 
   // ---- project files (export / import)
 
   openProjectMenu(): void {
     const body = h('div', 'menulist');
-    const row = (
-      icon: 'download' | 'upload' | 'star' | 'plus' | 'frame',
-      title: string,
-      sub: string,
-      fn: () => void,
-    ): HTMLElement => {
+    const row = (icon: IconName, title: string, sub: string, fn: () => void): HTMLElement => {
       const b = h('button', 'menurow');
       b.type = 'button';
       b.dataset.close = '';
@@ -1106,14 +1407,24 @@ export class App {
       b.addEventListener('click', fn);
       return b;
     };
+    const p = this.hist.present;
+    const active = this.activeSheet();
+    const n = p.sheets.length;
     body.append(
-      row('download', 'Save project', 'Save the sheet and layout as a .json file', () => this.exportProject()),
-      row('frame', 'Export SVG…', 'Vector paths in mm — the layout job or the whole drawing', () => this.openSvgMenu()),
-      row('upload', 'Open project…', 'Open a saved project — Undo brings the current sheet back', () => this.pickImport()),
-      row('star', 'Load an example', 'A patterned circle, a patterned polygon and a four-row layout', () => this.loadExample()),
-      row('plus', 'New sheet', 'Start from an empty work area', () => this.newSheet()),
+      row('download', 'Save project', `All ${n} sheet${n === 1 ? '' : 's'} as one .json file`, () => this.exportProject()),
+      row('frame', 'Export SVG…', 'Vector paths in mm for this sheet', () => this.openSvgMenu()),
+      row('upload', 'Open project…', 'Open a saved project (.json file)', () => this.pickImport()),
+      row('copy', 'Duplicate sheet', `Copy “${active.name}” as a new sheet`, () => this.duplicateSheet(active.id)),
+      row('text', 'Rename sheet…', 'Give the active sheet a new name', () => this.openRenameSheetDialog(active.id)),
+      row('grid', 'New project', 'Start over with one empty sheet', () => this.newProject()),
+      row('info', 'How to use', 'Short guide to Draw, Layout and Laser', () => this.openHelp(this.section)),
     );
     openDialog({ title: 'Project', body });
+  }
+
+  /** "How to use" guide for a tab (also reachable from the bottom of each panel). */
+  openHelp(section: Section = this.section): void {
+    openDialog({ title: 'How to use', body: helpDialogBody(section), wide: true });
   }
 
   /** `YYYYMMDD-HHMM` local timestamp for exported file names. */
@@ -1136,14 +1447,20 @@ export class App {
   }
 
   exportProject(): void {
+    const p = this.hist.present;
     const payload = {
       format: 'loom-project',
-      version: 1,
+      version: 2,
       savedAt: new Date().toISOString(),
+      active: this.activeSheet().id,
+      seq: p.seq,
+      sheets: p.sheets.map((s) => ({ id: s.id, name: s.name, doc: s.doc })),
+      // v1 readers (earlier Loom builds) open the active sheet from `doc`
       doc: this.doc,
     };
     this.downloadFile(`loom-${this.stamp()}.json`, JSON.stringify(payload, null, 2), 'application/json');
-    toast('Project saved', 'ok');
+    const n = p.sheets.length;
+    toast(n === 1 ? 'Project saved — 1 sheet' : `Project saved — ${n} sheets`, 'ok');
   }
 
   /** "Export SVG…" chooser: the layout job (what the laser draws) or the whole drawing. */
@@ -1152,7 +1469,7 @@ export class App {
     const jobRow = this.addMenuRow(
       'download',
       'Layout job',
-      hasLayout ? 'Exactly what the laser will draw — rows grouped, in mm' : 'Layout is empty — add rows first',
+      hasLayout ? 'Exactly what the laser will draw, in mm' : 'Layout is empty — add rows first',
       () => this.exportSvg('job'),
     );
     if (!hasLayout) jobRow.disabled = true;
@@ -1190,6 +1507,10 @@ export class App {
       toast('That file is too large to be a Loom project', 'err');
       return;
     }
+    if (this.isBusy()) {
+      toast('A plot is running — stop it before opening a project', 'info');
+      return;
+    }
     let raw: unknown;
     try {
       raw = JSON.parse(await file.text());
@@ -1197,29 +1518,41 @@ export class App {
       toast('That file is not valid JSON', 'err');
       return;
     }
-    const maybeDoc =
-      raw && typeof raw === 'object' && 'doc' in (raw as Record<string, unknown>)
-        ? (raw as { doc: unknown }).doc
-        : raw;
-    const doc = sanitizeDoc(maybeDoc);
-    if (!doc) {
+    const maybe = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+    let proj: Project | null = null;
+    let activeId: string | null = null;
+    if (maybe && Array.isArray(maybe.sheets)) {
+      // version 2 project file (all sheets)
+      proj = sanitizeProject(maybe);
+      if (typeof maybe.active === 'string') activeId = maybe.active;
+    } else {
+      // version 1 file ({ format, version, doc }) or a bare Doc
+      const docRaw = maybe && 'doc' in maybe ? maybe.doc : raw;
+      const doc = sanitizeDoc(docRaw);
+      if (doc) proj = projectFromDoc(doc);
+    }
+    if (!proj) {
       toast('That file does not contain a Loom project', 'err');
       return;
     }
     this.editor = null;
     this.draft = null;
     this.vertexSel = null;
-    this.selectedId = null;
+    this.setSelection([]);
     this.clearLayoutSelection();
     this.goMode = false;
+    this.cursorMode = false;
     this.tool = 'select';
-    this.hist.replace(doc);
+    this.hist.replace(proj);
+    this.activeSheetId = activeId && proj.sheets.some((s) => s.id === activeId) ? activeId : proj.sheets[0].id;
     this.saveNow();
     this.fitView();
-    this.updatePanel(true);
-    this.draw();
+    this.afterSheetChange();
+    const shapes = proj.sheets.reduce((n, s) => n + s.doc.items.length, 0);
+    const rows = proj.sheets.reduce((n, s) => n + s.doc.layout.length, 0);
+    const ns = proj.sheets.length;
     toast(
-      `Project opened — ${doc.items.length} shape${doc.items.length === 1 ? '' : 's'}, ${doc.layout.length} layout row${doc.layout.length === 1 ? '' : 's'}`,
+      `Project opened — ${ns} sheet${ns === 1 ? '' : 's'}, ${shapes} shape${shapes === 1 ? '' : 's'}, ${rows} layout row${rows === 1 ? '' : 's'}`,
       'ok',
     );
   }
@@ -1249,16 +1582,17 @@ export class App {
     const src = this.clipboard;
     if (!src || !src.length) return;
     if (this.editor) this.applyEditor();
-    const out: { ids: string[] } = { ids: [] };
-    this.hist.commit((dr) => {
+    const out: { ids: string[]; names: string[] } = { ids: [], names: [] };
+    this.commitSheet((dr) => {
       for (const s of src) {
         const n = ++dr.counters[s.kind];
         const it = structuredClone(s);
         it.id = newId();
         it.name = `${kindLabel(s.kind)} ${n}`;
-        moveItem(it, 10, -10);
+        // pasted copies sit exactly on top of the original (same position)
         dr.items.push(it);
         out.ids.push(it.id);
+        out.names.push(it.name);
       }
     });
     if (out.ids.length) {
@@ -1267,6 +1601,7 @@ export class App {
       this.setSelection(out.ids, out.ids[out.ids.length - 1] ?? null);
       this.section = 'draw';
       this.afterCommit(true);
+      toast(out.names.length === 1 ? `Pasted ${out.names[0]} — same position` : `Pasted ${out.names.length} shapes — same position`, 'ok');
     }
   }
 
@@ -1274,8 +1609,8 @@ export class App {
     const items = this.selectedItems();
     if (!items.length) return;
     if (this.editor) this.applyEditor();
-    const out: { ids: string[] } = { ids: [] };
-    this.hist.commit((dr) => {
+    const out: { ids: string[]; names: string[] } = { ids: [], names: [] };
+    this.commitSheet((dr) => {
       const next: Item[] = [];
       for (const it of dr.items) {
         next.push(it);
@@ -1284,9 +1619,10 @@ export class App {
         const copy = structuredClone(it);
         copy.id = newId();
         copy.name = `${kindLabel(it.kind)} ${n}`;
-        moveItem(copy, 10, -10);
+        // duplicates sit exactly on top of the original (same position)
         next.push(copy);
         out.ids.push(copy.id);
+        out.names.push(copy.name);
       }
       dr.items = next;
     });
@@ -1295,6 +1631,12 @@ export class App {
       this.vertexSel = null;
       this.setSelection(out.ids, out.ids[out.ids.length - 1] ?? null);
       this.afterCommit(true);
+      toast(
+        out.names.length === 1
+          ? `Duplicated ${out.names[0]} — same position`
+          : `Duplicated ${out.names.length} shapes — same position`,
+        'ok',
+      );
     }
   }
 
@@ -1303,7 +1645,7 @@ export class App {
     if (!items.length) return;
     if (this.editor) this.cancelEditor();
     const ids = new Set(items.map((i) => i.id));
-    this.hist.commit((dr) => {
+    this.commitSheet((dr) => {
       dr.items = dr.items.filter((i) => !ids.has(i.id));
       const removed = new Set(
         dr.layout.filter((e): e is Entry => e.op !== 'pause' && ids.has(e.itemId)).map((e) => e.id),
@@ -1399,7 +1741,7 @@ export class App {
     if (index < 0 || index >= item.points.length) return false;
     this.vertexSel = null;
     this.lastTap = null;
-    this.hist.commit((dr) => {
+    this.commitSheet((dr) => {
       const it = findItem(dr, itemId);
       if (!it || it.kind !== 'polygon' || it.points.length <= 3) return;
       it.points.splice(index, 1);
@@ -1411,7 +1753,7 @@ export class App {
   /** Insert a node after the edge pts[edgeIndex] → pts[edgeIndex + 1] as one undo step. */
   private insertPolygonNode(itemId: string, edgeIndex: number, p: Vec2): boolean {
     let newIndex = -1;
-    this.hist.commit((dr) => {
+    this.commitSheet((dr) => {
       const it = findItem(dr, itemId);
       if (!it || it.kind !== 'polygon' || it.points.length < 3) return;
       const n = it.points.length;
@@ -1456,9 +1798,15 @@ export class App {
     const picked = cur.filter((id) => this.selection.has(id));
     const rest = cur.filter((id) => !this.selection.has(id));
     if (!picked.length) return;
+    const items = this.selectedItems();
+    const who = items.length === 1 ? items[0].name : `${items.length} shapes`;
+    const dir = toFront ? 'front' : 'back';
     const next = toFront ? [...rest, ...picked] : [...picked, ...rest];
-    if (next.every((id, i) => id === cur[i])) return;
-    this.hist.commit((dr) => {
+    if (next.every((id, i) => id === cur[i])) {
+      toast(`${who} ${items.length === 1 ? 'is' : 'are'} already at the ${dir}`, 'info');
+      return;
+    }
+    this.commitSheet((dr) => {
       const pos = new Map(next.map((id, i) => [id, i]));
       dr.items = dr.items.slice().sort((a, b) => (pos.get(a.id) ?? 0) - (pos.get(b.id) ?? 0));
     });
@@ -1466,6 +1814,7 @@ export class App {
     this.updateHistButtons();
     this.updatePanel(false);
     this.draw();
+    toast(`${who} ${toFront ? 'brought to front' : 'sent to back'}`, 'ok');
   }
 
   /** Group geometry (multi-selection): move the whole selection or scale it evenly. */
@@ -1585,7 +1934,7 @@ export class App {
     const item = this.selectedItem();
     if (!item || item.kind !== 'text' || !isFontId(id) || item.font === id) return;
     if (this.editor) this.applyEditor();
-    this.hist.commit((dr) => {
+    this.commitSheet((dr) => {
       const it = dr.items.find((i) => i.id === item.id);
       if (!it) return;
       it.font = id;
@@ -1598,7 +1947,7 @@ export class App {
     const item = this.selectedItem();
     if (!item || item.kind !== 'text' || isStrokeFont(item.font)) return;
     if (textStyleOf(item) === style) return;
-    this.hist.commit((dr) => {
+    this.commitSheet((dr) => {
       const it = dr.items.find((i) => i.id === item.id);
       if (!it || isStrokeFont(it.font)) return;
       it.textStyle = style === 'fill' ? 'fill' : 'outline';
@@ -1634,10 +1983,10 @@ export class App {
     const item = this.selectedItem();
     if (!item || !canFill(item) || on === !!item.pattern) return;
     if (this.editor) this.applyEditor();
-    this.hist.commit((dr) => {
+    this.commitSheet((dr) => {
       const it = dr.items.find((i) => i.id === item.id);
       if (!it) return;
-      if (on) it.pattern = defaultPattern();
+      if (on) it.pattern = { ...this.lastPattern };
       else {
         it.pattern = null;
         const removed = dr.layout
@@ -1664,6 +2013,7 @@ export class App {
       // the slider stops at 400, typing may go well beyond it (up to 10000 strings)
       const n = clamp(Math.round(raw), 3, 10000);
       p.n = n;
+      this.rememberPattern(p);
       this.patternTouched();
       return n;
     }
@@ -1671,18 +2021,21 @@ export class App {
       let t = clamp(raw, 0, 999);
       if (!p.float) t = Math.round(t);
       p.t = t;
+      this.rememberPattern(p);
       this.patternTouched();
       return t;
     }
     if (field === 'rotate') {
       const d = clamp(raw, 0, 360);
       p.phase = d / 360;
+      this.rememberPattern(p);
       this.patternTouched();
       return Math.round(d);
     }
     // positive bloats the frame outward, negative insets it
     const m = clamp(roundTo(raw, 1), -5, 5);
     p.margin = m;
+    this.rememberPattern(p);
     this.patternTouched();
     return m;
   }
@@ -1691,12 +2044,13 @@ export class App {
     const item = this.selectedItem();
     const p = item?.pattern;
     if (!item || !p || p.float === on) return;
-    this.hist.commit((dr) => {
+    this.commitSheet((dr) => {
       const it = dr.items.find((i) => i.id === item.id);
       const pp = it?.pattern;
       if (!pp) return;
       pp.float = on;
       if (!on) pp.t = clamp(Math.round(pp.t), 0, 999);
+      this.rememberPattern(pp);
     });
     this.afterCommit(true);
   }
@@ -1709,22 +2063,47 @@ export class App {
     const next = normaliseWeaveStyle(style);
     if (normaliseWeaveStyle(p.style) === next) return;
     if (this.editor) this.applyEditor();
-    this.hist.commit((dr) => {
+    this.commitSheet((dr) => {
       const it = dr.items.find((i) => i.id === item.id);
       const pp = it?.pattern;
       if (!pp) return;
       pp.style = next;
       const t = defaultTForStyle(next, pp.n);
       pp.t = pp.float ? t : Math.round(t);
+      this.rememberPattern(pp);
     });
     this.afterCommit(false);
   }
 
   // ================================================================ draft tools
 
+  /** Ghost corners proposed for the polygon being drawn (only when "Propose next point" is ticked). */
+  draftGhosts(): GhostPoint[] {
+    if (!this.ghostPropose || this.section !== 'draw' || this.tool !== 'polygon') return [];
+    const d = this.draft;
+    if (!d || d.kind !== 'polygon' || d.points.length < 2) return [];
+    return polygonGhosts(d.points);
+  }
+
   private createSnap(raw: Vec2): { p: Vec2; snap: SnapResult | null } {
     if (!this.snapEnabled) return { p: raw, snap: null };
-    const s = findSnap(this.doc, raw, this.snapRadius(), {});
+    const radius = this.snapRadius();
+    // a ghost proposal of the polygon draft wins when the pointer is close to it
+    let ghost: { g: GhostPoint; d: number } | null = null;
+    for (const g of this.draftGhosts()) {
+      const d = dist(raw, g.p);
+      if (d <= radius && (!ghost || d < ghost.d)) ghost = { g, d };
+    }
+    if (ghost) {
+      const g = ghost.g;
+      const p = { x: g.p.x, y: g.p.y };
+      const label =
+        g.kind === 'straight'
+          ? `Same line · ${fmtNum(g.len, 1)} mm`
+          : `Same corner · ${fmtNum(g.len, 1)} mm · ${fmtNum(g.ang, 1)}°`;
+      return { p, snap: { p, kind: 'ghost', label } };
+    }
+    const s = findSnap(this.doc, raw, radius, {});
     return { p: s ? s.p : raw, snap: s };
   }
 
@@ -1796,7 +2175,7 @@ export class App {
   /** Text tool: tap places a text item at the tapped anchor and focuses the text field. */
   private createTextItem(at: Vec2): void {
     const out: { item: Item | null } = { item: null };
-    this.hist.commit((dr) => {
+    this.commitSheet((dr) => {
       const n = ++dr.counters.text;
       const item: Item = {
         id: newId(),
@@ -1884,7 +2263,7 @@ export class App {
   /** Finish any polygon (hand-drawn or a premade Square / Rectangle / Triangle). */
   private finishPolygonPoints(points: Vec2[], equi = false): void {
     const out: { item: Item | null } = { item: null };
-    this.hist.commit((dr) => {
+    this.commitSheet((dr) => {
       const n = ++dr.counters.polygon;
       const item: Item = {
         id: newId(),
@@ -1910,7 +2289,7 @@ export class App {
       return;
     }
     const out: { item: Item | null } = { item: null };
-    this.hist.commit((dr) => {
+    this.commitSheet((dr) => {
       const n = ++dr.counters.line;
       const item: Item = {
         id: newId(),
@@ -1931,7 +2310,7 @@ export class App {
     const d = this.draft;
     if (!d || d.kind !== 'circle') return;
     const out: { item: Item | null } = { item: null };
-    this.hist.commit((dr) => {
+    this.commitSheet((dr) => {
       const n = ++dr.counters.circle;
       const item: Item = {
         id: newId(),
@@ -2026,6 +2405,7 @@ export class App {
       this.popL1.textContent = 'Side';
       this.popL2.textContent = 'Base angle';
       if (flip) flip.hidden = true;
+      this.popProposeRow.hidden = true;
       this.popI1.value = fmtNum(baseSide(item), 1);
       this.popI2.value = fmtNum(baseAngle(item), 1);
       this.draw();
@@ -2052,6 +2432,9 @@ export class App {
     this.popL1.textContent = 'Length';
     this.popL2.textContent = info.first ? 'Angle from +X' : 'Angle';
     if (flip) flip.hidden = info.first;
+    // the "Propose next point" tick-box only makes sense while drawing a polygon
+    this.popProposeRow.hidden = !(target.type === 'draft' && this.draft?.kind === 'polygon');
+    this.popPropose.checked = this.ghostPropose;
     this.popI1.value = fmtNum(info.len, 1);
     this.popI2.value = fmtNum(info.ang, 1);
     this.draw();
@@ -2854,7 +3237,7 @@ export class App {
       const step = e.shiftKey ? 10 : 1;
       const dx = k === 'arrowleft' ? -step : k === 'arrowright' ? step : 0;
       const dy = k === 'arrowdown' ? -step : k === 'arrowup' ? step : 0;
-      this.hist.commit((dr) => {
+      this.commitSheet((dr) => {
         for (const it of dr.items) if (this.selection.has(it.id)) moveItem(it, dx, dy);
       });
       this.save();
@@ -2940,9 +3323,9 @@ export class App {
   private openAddSelectedDialog(item: Item): void {
     const body = h('div', 'menulist');
     body.append(
-      this.addMenuRow('star', 'Pattern', 'The woven strings inside the shape', () => this.addEntries(item.id, ['pattern'])),
+      this.addMenuRow('star', 'Pattern', 'The woven strings', () => this.addEntries(item.id, ['pattern'])),
       this.addMenuRow('frame', 'Outline', 'The border only', () => this.addEntries(item.id, ['outline'])),
-      this.addMenuRow('shapes', 'Both', 'Pattern first, then its outline — added together', () =>
+      this.addMenuRow('shapes', 'Both', 'Pattern first, then the outline', () =>
         this.addEntries(item.id, ['pattern', 'outline']),
       ),
     );
@@ -2952,9 +3335,9 @@ export class App {
   private openAddTextDialog(item: Item): void {
     const body = h('div', 'menulist');
     body.append(
-      this.addMenuRow('grid', 'Fill', 'Solid hatch lines inside the letters', () => this.addEntries(item.id, ['fill'])),
-      this.addMenuRow('frame', 'Outline', 'Trace the letter contours only', () => this.addEntries(item.id, ['outline'])),
-      this.addMenuRow('shapes', 'Both', 'Fill first, then its outline — added together', () =>
+      this.addMenuRow('grid', 'Fill', 'Hatch lines inside the letters', () => this.addEntries(item.id, ['fill'])),
+      this.addMenuRow('frame', 'Outline', 'The letter outlines only', () => this.addEntries(item.id, ['outline'])),
+      this.addMenuRow('shapes', 'Both', 'Fill first, then the outline', () =>
         this.addEntries(item.id, ['fill', 'outline']),
       ),
     );
@@ -2989,7 +3372,7 @@ export class App {
       speed: this.lastSettings.speed,
       passes: op === 'pattern' ? 1 : this.lastSettings.passes,
     }));
-    this.hist.commit((dr) => {
+    this.commitSheet((dr) => {
       dr.layout.push(...entries);
     });
     this.selectedId = itemId;
@@ -3006,16 +3389,16 @@ export class App {
     if (!this.doc.items.length) return;
     const body = h('div', 'menulist');
     body.append(
-      this.addMenuRow('grid', 'Fills (patterns)', 'Pattern for every woven shape, Fill for fillable text — no outlines', () =>
+      this.addMenuRow('grid', 'Fills (patterns)', 'Pattern for woven shapes, fill for text', () =>
         this.addAllFromDrawing('fills'),
       ),
-      this.addMenuRow('frame', 'Outlines', 'One Outline per shape (lines stay Line) — no fills', () =>
+      this.addMenuRow('frame', 'Outlines', 'One outline per shape — lines stay lines', () =>
         this.addAllFromDrawing('outlines'),
       ),
       this.addMenuRow(
         'shapes',
         'Both',
-        'Shape by shape: its fill/pattern first, then its outline — then the next shape',
+        'Each shape in turn: its fill/pattern first, then its outline',
         () => this.addAllFromDrawing('both'),
       ),
     );
@@ -3061,7 +3444,7 @@ export class App {
       toast(choice === 'fills' ? 'Nothing to fill — no patterned shapes or fillable text' : 'Nothing to add', 'info');
       return;
     }
-    this.hist.commit((dr) => {
+    this.commitSheet((dr) => {
       dr.layout.push(...entries);
     });
     this.save();
@@ -3075,7 +3458,7 @@ export class App {
   addPauseToLayout(): void {
     if (this.layoutEntryCount() < 2) return;
     const pause: PauseItem = { id: newId(), op: 'pause' };
-    this.hist.commit((dr) => {
+    this.commitSheet((dr) => {
       dr.layout.push(pause);
     });
     this.save();
@@ -3090,7 +3473,7 @@ export class App {
     const ids = new Set(this.layoutSelection);
     if (!ids.size) return;
     let n = 0;
-    this.hist.commit((dr) => {
+    this.commitSheet((dr) => {
       dr.layout = dr.layout.filter((e) => {
         if (e.op === 'pause' || !ids.has(e.id)) return true;
         n++;
@@ -3107,7 +3490,7 @@ export class App {
 
   removeEntry(id: string): void {
     this.layoutSelection.delete(id);
-    this.hist.commit((dr) => {
+    this.commitSheet((dr) => {
       dr.layout = dr.layout.filter((e) => e.id !== id);
     });
     this.save();
@@ -3181,7 +3564,7 @@ export class App {
     const ids = new Set(this.layoutSelection);
     if (!ids.size) return;
     let n = 0;
-    this.hist.commit((dr) => {
+    this.commitSheet((dr) => {
       for (const e of dr.layout) {
         if (e.op === 'pause' || !ids.has(e.id)) continue;
         n++;
@@ -3203,7 +3586,7 @@ export class App {
   setLayoutOrder(ids: string[]): void {
     const cur = this.doc.layout.map((e) => e.id);
     if (cur.length !== ids.length || cur.some((id, i) => id !== ids[i])) {
-      this.hist.commit((dr) => {
+      this.commitSheet((dr) => {
         const pos = new Map(ids.map((id, i) => [id, i]));
         dr.layout = dr.layout.slice().sort((a, b) => (pos.get(a.id) ?? 0) - (pos.get(b.id) ?? 0));
       });
@@ -3218,7 +3601,8 @@ export class App {
     if (!Number.isFinite(raw)) return this.doc.sheet[field];
     this.hist.begin();
     const v = clamp(roundTo(raw, 1), 50, 3000);
-    this.doc.sheet[field] = v;
+    // the work area is shared: every sheet in the project uses the same size
+    for (const sh of this.hist.present.sheets) sh.doc.sheet[field] = v;
     this.clampView();
     this.draw();
     this.refreshLive();
@@ -3525,7 +3909,7 @@ export class App {
     }
     const body = h('div');
     body.append(
-      note('The head follows every outline in the layout with the laser at 2 % power. Wear goggles.'),
+      note('The head follows every outline at 2 % power. Wear goggles.'),
       this.dialogActions(
         button('Cancel', { cls: 'ghost' }),
         button('Trace', { cls: 'primary', onClick: () => void this.startTrace() }),
@@ -3736,7 +4120,6 @@ export class App {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
-    this.hintEl.textContent = this.hintText();
 
     const v = this.view;
     const doc = this.doc;
@@ -4202,6 +4585,31 @@ export class App {
         ctx.strokeStyle = ACCENT;
         ctx.lineWidth = px(1.8);
         ctx.stroke();
+      }
+      // ghost proposals for the next polygon corner (repeat last segment / last corner)
+      if (d.kind === 'polygon' && pts.length >= 2) {
+        const lastPt = pts[pts.length - 1];
+        const aimed = this.snapShown && this.snapShown.kind === 'ghost' ? this.snapShown.p : null;
+        for (const g of this.draftGhosts()) {
+          const active = !!aimed && dist(aimed, g.p) < 1e-6;
+          ctx.save();
+          ctx.strokeStyle = active ? 'rgba(207, 90, 30, 0.5)' : 'rgba(207, 90, 30, 0.24)';
+          ctx.lineWidth = px(1.2);
+          ctx.setLineDash([px(2), px(4)]);
+          ctx.beginPath();
+          ctx.moveTo(lastPt.x, lastPt.y);
+          ctx.lineTo(g.p.x, g.p.y);
+          ctx.stroke();
+          ctx.setLineDash(active ? [] : [px(3), px(3)]);
+          ctx.beginPath();
+          ctx.arc(g.p.x, g.p.y, px(active ? 6 : 5), 0, Math.PI * 2);
+          ctx.fillStyle = active ? 'rgba(207, 90, 30, 0.2)' : 'rgba(255, 253, 249, 0.88)';
+          ctx.fill();
+          ctx.strokeStyle = active ? ACCENT : 'rgba(207, 90, 30, 0.62)';
+          ctx.lineWidth = px(active ? 1.8 : 1.4);
+          ctx.stroke();
+          ctx.restore();
+        }
       }
     } else if (d.kind === 'circle') {
       const c = d.center;

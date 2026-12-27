@@ -23,7 +23,7 @@ import {
   textHitTest,
   textLayout,
 } from './fonts';
-import type { Doc, Entry, Item, Kind, Op, Pattern, Vec2 } from './types';
+import type { Doc, Entry, Item, Kind, Op, Pattern, Project, Sheet, Vec2 } from './types';
 
 export const COLORS = ['#cf5a1e', '#2f5d8c', '#3f7a5c', '#8a4f7d', '#c08a1e', '#3a3630'];
 
@@ -52,6 +52,30 @@ export function cloneDoc(doc: Doc): Doc {
 }
 
 export function docsEqual(a: Doc, b: Doc): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+/** A fresh sheet with its own empty drawing + layout on the given work area. */
+export function newSheet(name: string, size = { w: 410, h: 400 }): Sheet {
+  const doc = newDoc();
+  doc.sheet = { w: size.w, h: size.h };
+  return { id: newId(), name, doc };
+}
+
+export function newProject(): Project {
+  return { sheets: [newSheet('Sheet 1')], seq: 2 };
+}
+
+/** Wrap a single Doc (older project files / storage) as a one-sheet project. */
+export function projectFromDoc(doc: Doc, name = 'Sheet 1'): Project {
+  return { sheets: [{ id: newId(), name, doc }], seq: 2 };
+}
+
+export function cloneProject(p: Project): Project {
+  return structuredClone(p);
+}
+
+export function projectsEqual(a: Project, b: Project): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
@@ -478,6 +502,51 @@ export function sanitizeDoc(raw: unknown): Doc | null {
     });
   }
   return doc;
+}
+
+/**
+ * Validate one untrusted Pattern (e.g. the remembered last-edited pattern), or
+ * null when it is not a usable pattern object.
+ */
+export function sanitizePattern(raw: unknown): Pattern | null {
+  return readPattern(raw);
+}
+
+/** Validate untrusted JSON (local storage / project file) into a clean Project,
+ * or null. Every sheet is sanitised like a Doc; the work area is shared, so
+ * every sheet is forced to the first sheet's size.
+ */
+export function sanitizeProject(raw: unknown): Project | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  if (!Array.isArray(r.sheets)) return null;
+  const sheets: Sheet[] = [];
+  const ids = new Set<string>();
+  let seq = Math.max(2, Math.round(finite(r.seq, 2)));
+  for (const rawSheet of r.sheets) {
+    if (!rawSheet || typeof rawSheet !== 'object') continue;
+    const rs = rawSheet as Record<string, unknown>;
+    const doc = sanitizeDoc(rs.doc);
+    if (!doc) continue;
+    let id = typeof rs.id === 'string' && rs.id && !ids.has(rs.id) ? rs.id : newId();
+    while (ids.has(id)) id = newId();
+    ids.add(id);
+    const name =
+      typeof rs.name === 'string' && rs.name.trim()
+        ? rs.name.replace(/\s+/g, ' ').trim().slice(0, 40)
+        : `Sheet ${sheets.length + 1}`;
+    sheets.push({ id, name, doc });
+  }
+  if (!sheets.length) return null;
+  // shared work area: every sheet uses the first sheet's size
+  const size = { ...sheets[0].doc.sheet };
+  for (const sh of sheets) sh.doc.sheet = { ...size };
+  // keep default sheet numbers clear of existing "Sheet N" names
+  for (const sh of sheets) {
+    const m = /^Sheet (\d+)$/.exec(sh.name);
+    if (m) seq = Math.max(seq, Number(m[1]) + 1);
+  }
+  return { sheets, seq: Math.min(100000, seq) };
 }
 
 export function kindLabel(kind: Kind): string {

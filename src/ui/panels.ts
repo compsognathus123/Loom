@@ -155,6 +155,20 @@ function helpRow(icon: IconName, title: string, text: string): HTMLElement {
   return row;
 }
 
+/** "How to use" button at the bottom of every panel — opens the guide on that tab. */
+function helpFooter(app: App, section: 'draw' | 'layout' | 'laser'): HTMLElement {
+  const wrap = h('div', 'panel-help');
+  const b = button('How to use', {
+    cls: 'ghost full small help-btn',
+    icon: 'info',
+    title: 'Short guide to this tab and its main buttons',
+    onClick: () => app.openHelp(section),
+  });
+  b.dataset.help = section;
+  wrap.append(b);
+  return wrap;
+}
+
 function textControls(app: App, item: Item): HTMLElement {
   const wrap = h('div', 'textctl');
 
@@ -222,7 +236,7 @@ function textControls(app: App, item: Item): HTMLElement {
   // outline vs solid hatch fill
   const style = textStyleOf(item);
   if (isStrokeFont(item.font)) {
-    wrap.append(note('Single-stroke engraving font: it burns as clean lines — no fill.', 'note fine'));
+    wrap.append(note('Single-stroke font — burns as clean lines, no fill.', 'note fine'));
   } else {
     wrap.append(h('span', 'flabel', 'Style'));
     wrap.append(
@@ -257,11 +271,9 @@ function textControls(app: App, item: Item): HTMLElement {
       const fillGeo = h('div', 'geo');
       fillGeo.append(geoField(app, 'hatch', 'Fill spacing', 'mm', 2, 0.05));
       wrap.append(fillGeo);
-      wrap.append(
-        note('Solid hatch lines fill the letters; holes stay open. Choose their direction and the spacing between lines.', 'note fine'),
-      );
+      wrap.append(note('Hatch lines fill the letters; holes stay open.', 'note fine'));
     } else {
-      wrap.append(note('Outline traces the letter contours. Switch to Filled for solid hatch letters.', 'note fine'));
+      wrap.append(note('Traces the letter outlines. Pick Filled for solid hatch letters.', 'note fine'));
     }
   }
 
@@ -281,41 +293,24 @@ function drawPanel(app: App): HTMLElement[] {
   out.push(
     panelHead(
       'Drawing',
-      item ? `${item.name} · ${kindLabel(item.kind)}` : 'Create shapes, then weave strings inside them.',
+      item ? `${item.name} · ${kindLabel(item.kind)}` : 'Draw shapes, then fill them with woven strings.',
     ),
   );
 
   if (!item) {
     out.push(
       card(
-        helpRow(
-          'polygon',
-          'Polygon',
-          'Tap to place points. The pill shows the length and the angle to the previous segment — tap it to type exact values. Tap the first point to close.',
-        ),
-        helpRow(
-          'circle',
-          'Circle',
-          'Tap the centre, then a point on the rim. Drag the rim handle or type the radius later.',
-        ),
-        helpRow('line', 'Line', 'Two points — the line finishes on the second tap.'),
-        helpRow(
-          'shapes',
-          'Square · Rectangle · Triangle',
-          'Pick one from the shapes button in the palette. Tap two corners — the triangle’s third point is placed for you.',
-        ),
-        helpRow(
-          'text',
-          'Text',
-          'Tap the sheet to place text, then type in the inspector. Pick a font art; fill letters with solid hatch lines or trace their outlines.',
-        ),
+        helpRow('polygon', 'Polygon', 'Tap point by point; tap the first point again to close.'),
+        helpRow('circle', 'Circle', 'Tap the centre, then the rim.'),
+        helpRow('line', 'Line', 'Tap both ends — done.'),
+        helpRow('shapes', 'Square · Rectangle · Triangle', 'Pick one from the shapes button, then tap two corners.'),
+        helpRow('text', 'Text', 'Tap the sheet, then type in this panel.'),
       ),
     );
     out.push(
       note(
-        'Angles are always the smaller angle between two neighbouring segments — usually the interior corner. ' +
-          'Use <b>Flip</b> in the pill editor to measure to the other side. The magnet catches corners, centres, ' +
-          'midpoints and edges; without it, points round to whole millimetres.',
+        'The magnet catches corners, centres, midpoints and edges of other shapes. ' +
+          'With it off, new points land on whole millimetres.',
         'note fine',
       ),
     );
@@ -330,7 +325,9 @@ function drawPanel(app: App): HTMLElement[] {
       }),
       button('New sheet', {
         cls: 'ghost',
-        onClick: () => app.newSheet(),
+        icon: 'plus',
+        title: 'Add an empty sheet to this project and switch to it',
+        onClick: () => app.addSheet(),
       }),
     );
     out.push(row);
@@ -346,6 +343,7 @@ function drawPanel(app: App): HTMLElement[] {
         ),
       );
     }
+    out.push(helpFooter(app, 'draw'));
     return out;
   }
 
@@ -425,12 +423,12 @@ function drawPanel(app: App): HTMLElement[] {
   out.push(
     note(
       item.kind === 'polygon'
-        ? 'X / Y is the bottom-left corner of the bounding box. The lock between W and H keeps the shape’s aspect ratio.'
+        ? 'X / Y is the bottom-left corner; W and H are its size. The lock keeps the aspect ratio.'
         : item.kind === 'circle'
           ? 'X / Y is the centre.'
           : item.kind === 'text'
-            ? 'X / Y is the centre of the text block; Size is the em height in mm.'
-            : 'X / Y is the midpoint; angle is the heading (0° = right).',
+            ? 'X / Y is the centre of the text block. Size is the letter height in mm.'
+            : 'X / Y is the midpoint; Angle 0° points right.',
       'note fine',
     ),
   );
@@ -438,25 +436,13 @@ function drawPanel(app: App): HTMLElement[] {
     const addNode = button('Add node', {
       cls: 'ghost small add-node',
       icon: 'plus',
-      title: 'Add a node at the middle of the longest edge — or double-click / double-tap any edge on the sheet',
+      title: 'Add a node in the middle of the longest edge — or double-click any edge on the sheet',
       onClick: () => app.addNodeLongestEdge(),
     });
     addNode.dataset.addnode = '';
     out.push(btnRow(addNode));
     out.push(
-      note(
-        'Double-click an edge on the sheet (double-tap on touch) to add a node right there; double-click a node to remove it (3 nodes minimum). <b>Add node</b> puts one on the middle of the longest edge.',
-        'note fine',
-      ),
-    );
-  }
-  if (isEqui(item)) {
-    out.push(
-      note(
-        'Triangle: <b>Base angle</b> turns the base relative to the canvas (+X); <b>Side</b> scales all three sides around its centre. ' +
-          'The pill on the base edge edits both at once.',
-        'note fine',
-      ),
+      note('Double-click an edge to add a node there, or a node to remove it.', 'note fine'),
     );
   }
 
@@ -535,14 +521,11 @@ function drawPanel(app: App): HTMLElement[] {
         }).el,
       );
       out.push(
-        note(
-          'Bleed grows the frame past the edge (+) or pulls it inside (−). Rotate shifts or turns the weave; fractional T lets values sit between whole steps.',
-          'note fine',
-        ),
+        note('Bleed: + grows the frame past the edge, − pulls it inside. Fractional T allows values between whole numbers.', 'note fine'),
       );
     } else {
       out.push(
-        note('The shape stays an outline. Flip the switch to fill it with strings.', 'note fine'),
+        note('Off: the shape stays an outline. Switch on to fill it with strings.', 'note fine'),
       );
     }
   }
@@ -570,6 +553,7 @@ function drawPanel(app: App): HTMLElement[] {
       button('Duplicate', { cls: 'ghost', icon: 'copy', onClick: () => app.duplicateSelected() }),
       button('Delete', { cls: 'ghost danger-text', icon: 'trash', onClick: () => app.deleteSelected() }),
     ),
+    helpFooter(app, 'draw'),
   );
 
   return out;
@@ -629,10 +613,7 @@ function multiDrawPanel(app: App, items: Item[]): HTMLElement[] {
   nameWrap.append(h('span', 'flabel', 'Name'), nameInp);
   out.push(nameWrap);
   out.push(
-    note(
-      `Every selected shape gets this name with <b>1</b> … <b>${items.length}</b> appended, in drawing order — e.g. “Star 1”, “Star 2”.`,
-      'note fine',
-    ),
+    note(`Adds <b>1</b> … <b>${items.length}</b> to this name in drawing order — e.g. “Star 1”, “Star 2”.`, 'note fine'),
   );
   out.push(
     note(
@@ -640,7 +621,7 @@ function multiDrawPanel(app: App, items: Item[]): HTMLElement[] {
         .slice(0, 5)
         .map((i) => escapeHtml(i.name))
         .join(', ')}</b>${items.length > 5 ? ` … +${items.length - 5}` : ''}. ` +
-        'Ctrl/⌘/Shift-click or long-press on touch adds or removes shapes. Ctrl-drag (⌘-drag) on the sheet draws a selection box that adds every shape it touches. Drag any member to move the group; use the box corners to resize and the knob to rotate.',
+        'Drag any shape to move the group, the corners to resize, the knob to rotate. Ctrl/⌘-drag draws a selection box.',
       'note fine',
     ),
   );
@@ -656,14 +637,14 @@ function multiDrawPanel(app: App, items: Item[]): HTMLElement[] {
   out.push(geo);
   out.push(
     note(
-      'X / Y is the bottom-left of the selection and moves every selected shape. W / H scale the whole selection evenly around that corner.',
+      'X / Y moves the whole selection; W / H scales it evenly from the bottom-left corner.',
       'note fine',
     ),
   );
 
   out.push(secLabel('Colour'));
   out.push(colorRow(app, items));
-  out.push(note('Pattern, text and per-shape details are edited one shape at a time.', 'note fine'));
+  out.push(note('Pattern and text settings are edited one shape at a time.', 'note fine'));
 
   out.push(
     btnRow(
@@ -684,6 +665,7 @@ function multiDrawPanel(app: App, items: Item[]): HTMLElement[] {
       button('Duplicate', { cls: 'ghost', icon: 'copy', onClick: () => app.duplicateSelected() }),
       button('Delete', { cls: 'ghost danger-text', icon: 'trash', onClick: () => app.deleteSelected() }),
     ),
+    helpFooter(app, 'draw'),
   );
   return out;
 }
@@ -809,7 +791,7 @@ function layoutPanel(app: App): HTMLElement[] {
   const out: HTMLElement[] = [];
   const doc: Doc = app.doc;
 
-  out.push(panelHead('Laser layout', 'One row per laser pass, top to bottom. Drag the grip to reorder.'));
+  out.push(panelHead('Laser layout', 'One row per laser pass, top to bottom.'));
 
   out.push(
     button('Add from drawing', {
@@ -828,19 +810,19 @@ function layoutPanel(app: App): HTMLElement[] {
         onClick: () => app.addSelectedToLayout(),
       }),
     );
-    out.push(note(`Selected on the sheet: <b>${escapeHtml(sel.name)}</b>${sel.pattern ? ' · with a string pattern' : ''}`, 'note fine'));
+    out.push(note(`On the sheet: <b>${escapeHtml(sel.name)}</b>${sel.pattern ? ' · has a string pattern' : ''}`, 'note fine'));
   }
 
   if (!doc.layout.length) {
     out.push(
       card(
         note(
-          'Nothing queued yet. Add a shape or a pattern, then give each row its own power and speed. ' +
-            'The same shape can appear several times — for example a pattern first and its outline last.',
+          'Nothing queued yet. Pick shapes with <b>Add from drawing</b>, then give each row its own power and speed.',
           'note center',
         ),
       ),
     );
+    out.push(helpFooter(app, 'layout'));
     return out;
   }
 
@@ -853,7 +835,7 @@ function layoutPanel(app: App): HTMLElement[] {
         icon: 'pause',
         onClick: () => app.addPauseToLayout(),
       }),
-      note('A pause row stops plotting there — laser off — until you press Continue. Drag it anywhere between pieces.', 'note fine'),
+      note('A pause row turns the laser off and waits for Continue. Drag it anywhere between pieces.', 'note fine'),
     );
   }
 
@@ -911,7 +893,7 @@ function layoutPanel(app: App): HTMLElement[] {
     });
     const actions = h('div', 'batch-actions');
     actions.append(apply, del);
-    batch.append(head, fields, actions, note('Only filled fields are applied. Passes skip patterns.', 'note fine'));
+    batch.append(head, fields, actions, note('Only filled fields change. Patterns always run one pass.', 'note fine'));
     out.push(batch);
   }
 
@@ -1075,6 +1057,7 @@ function layoutPanel(app: App): HTMLElement[] {
     }
   });
 
+  out.push(helpFooter(app, 'layout'));
   return out;
 }
 
@@ -1083,7 +1066,7 @@ export function addDialogBody(app: App): HTMLElement {
   const body = h('div', 'addlist');
   const doc = app.doc;
   if (!doc.items.length) {
-    body.append(note('Nothing drawn yet — create a shape in the Drawing section first.', 'note'));
+    body.append(note('Nothing drawn yet. Draw a shape on this sheet first.', 'note'));
     return body;
   }
   // sorted by name (natural order) — Add All adds the rows in this same order
@@ -1120,7 +1103,7 @@ export function addDialogBody(app: App): HTMLElement {
   }
   body.append(
     note(
-      'Pattern adds the strings, Outline the border (or the letter contours), Fill the solid hatch inside letters; Both adds the fill/pattern first and its outline right after — one undo removes them together.',
+      '<b>Pattern</b> the woven strings · <b>Outline</b> the border or letter outlines · <b>Fill</b> hatch inside letters · <b>Both</b> the fill/pattern first, then the outline.',
       'note fine',
     ),
   );
@@ -1216,13 +1199,13 @@ function laserPanel(app: App): HTMLElement[] {
       details.append(pre);
       out.push(details);
     } else {
-      out.push(note('No settings loaded yet — press <b>Read EEPROM</b> to fetch $$ from the controller.', 'note fine'));
+      out.push(note('Press <b>Read EEPROM</b> to load the controller’s settings.', 'note fine'));
     }
   }
   if (!connected && !webSerialAvailable()) {
     out.push(
       note(
-        'This browser can’t talk to USB serial — open Loom in <b>Chrome or Edge</b> to connect the laser. The Simulator still works here.',
+        'This browser can’t reach USB serial. Open Loom in <b>Chrome or Edge</b> to connect the laser — or use the Simulator here.',
         'warnline',
       ),
     );
@@ -1232,7 +1215,7 @@ function laserPanel(app: App): HTMLElement[] {
   out.push(secLabel('Position & origin'));
   out.push(
     note(
-      'The teal crosshair is the <b>sheet cursor</b>. <b>Zero here</b> makes the real head’s current position sheet 0, 0 — a software zero only, the controller is not changed. <b>Set cursor position</b> lets you tap where the real laser is right now.',
+      'The teal crosshair shows where the laser head sits on the sheet. <b>Zero here</b> makes its current spot sheet 0, 0 — software only, the controller keeps its own zero.',
     ),
   );
   const curLine = h('div', 'note fine cursor-pos');
@@ -1271,7 +1254,7 @@ function laserPanel(app: App): HTMLElement[] {
   );
   out.push(originActions);
   if (app.cursorMode) {
-    out.push(note('Tap the sheet where the real laser head is right now — only the software cursor moves, the machine stays put.', 'note fine'));
+    out.push(note('Tap where the laser head is right now — only the cursor moves, the machine stays put.', 'note fine'));
   }
   out.push(
     switchRow('Go to point', app.goMode, () => app.toggleGoMode()),
@@ -1348,7 +1331,7 @@ function laserPanel(app: App): HTMLElement[] {
   });
   geo.append(wf.el, hf.el);
   out.push(geo);
-  out.push(note('Match your machine’s work area. The sheet on the canvas is this size.', 'note fine'));
+  out.push(note('Your machine’s bed size — shared by every sheet in the project.', 'note fine'));
 
   app.onLive(() => {
     const i = app.jobInfo();
@@ -1363,5 +1346,6 @@ function laserPanel(app: App): HTMLElement[] {
     if (document.activeElement !== hf.input) hf.set(app.doc.sheet.h);
   });
 
+  out.push(helpFooter(app, 'laser'));
   return out;
 }

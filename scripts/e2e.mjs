@@ -98,6 +98,15 @@ const state = () =>
       layout: a.doc.layout.map((e) => ({ id: e.id, itemId: e.itemId, op: e.op, power: e.power, speed: e.speed, passes: e.passes })),
       selected: it ? it.id : null,
       selection: [...a.selection],
+      sheet: { id: a.activeSheet().id, name: a.activeSheet().name },
+      sheets: a.project.sheets.map((s) => ({
+        id: s.id,
+        name: s.name,
+        items: s.doc.items.length,
+        layout: s.doc.layout.length,
+        w: s.doc.sheet.w,
+        h: s.doc.sheet.h,
+      })),
       draft: a.draft ? a.draft.kind : null,
       editor: !!a.editor,
       canUndo: a.hist.canUndo(),
@@ -155,6 +164,10 @@ const stages = {
     const s = await state();
     check('fresh document is empty', s.items.length === 0 && s.layout.length === 0);
     check('draw section active', s.section === 'draw');
+    check(
+      'no hint infobox sits on the working area',
+      (await page.locator('#hint, .hintbar').count()) === 0 && (await page.evaluate(() => document.getElementById('hint') === null)),
+    );
   },
 
   async example() {
@@ -211,6 +224,10 @@ const stages = {
     await page.locator('#pill').click();
     await page.waitForTimeout(100);
     check('popover opens on pill click', await page.locator('#popover').isVisible());
+    check(
+      'the "Propose next point" tick-box only appears on polygon drafts, not when editing an existing vertex',
+      await page.locator('#pop-propose-row').isHidden(),
+    );
     check('pill editor offers Flips for polygon angles', await page.locator('#pop-flip').isVisible());
     await shot('05-pill-popover');
     await page.locator('#pop-i1').fill('150');
@@ -246,6 +263,189 @@ const stages = {
     await page.waitForTimeout(150);
     s = await state();
     check('undo restores the vertex', Math.abs(s.items[0].points[2][0] - 150) < 0.01 && Math.abs(s.items[0].points[2][1] - 160) < 0.01, JSON.stringify(s.items[0].points[2]));
+
+    // ---------- polygon ghost corners: repeat last segment (straight) or repeat the last corner
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('p');
+    await page.waitForTimeout(120);
+    await tapWorld(220, 250);
+    await tapWorld(280, 310);
+    await page.waitForTimeout(180);
+    const ghostState = () =>
+      page.evaluate(() =>
+        window.app.draftGhosts().map((g) => ({ kind: g.kind, x: g.p.x, y: g.p.y, len: g.len, ang: g.ang, heading: g.heading })),
+      );
+    const draftPts = () => page.evaluate(() => (window.app.draft ? window.app.draft.points.map((p) => [p.x, p.y]) : null));
+    const snapNow = () =>
+      page.evaluate(() =>
+        window.app.snapShown
+          ? { kind: window.app.snapShown.kind, label: window.app.snapShown.label, x: window.app.snapShown.p.x, y: window.app.snapShown.p.y }
+          : null,
+      );
+    let base = await draftPts();
+    let [ax, ay] = base[0];
+    let [bx, by] = base[1];
+    let L = Math.hypot(bx - ax, by - ay);
+    let h = Math.atan2(by - ay, bx - ax); // first segment heading
+    const hDeg = (h * 180) / Math.PI;
+    const stX = bx + (bx - ax);
+    const stY = by + (by - ay);
+    const cnX = bx + L * Math.cos(2 * h);
+    const cnY = by + L * Math.sin(2 * h);
+    // opt-in: off by default → no ghosts, and pointing at a proposal does nothing
+    let gh = await ghostState();
+    await moveWorld(stX + 3, stY - 2);
+    await page.waitForTimeout(180);
+    let sn = await snapNow();
+    check(
+      'ghost corners are off by default: no proposals and no ghost snapping while pointing there',
+      gh.length === 0 && !(sn && sn.kind === 'ghost'),
+      JSON.stringify({ gh, sn }),
+    );
+    // tick "Propose next point" in the pill editor (tap the pill on the last line)
+    await page.locator('#pill').click();
+    await page.waitForTimeout(180);
+    const proposeRow = page.locator('#pop-propose-row');
+    const proposeBox = page.locator('#pop-propose');
+    check(
+      'the pill editor of a polygon draft offers the "Propose next point" tick-box (unticked)',
+      (await page.locator('#popover').isVisible()) &&
+        (await proposeRow.isVisible()) &&
+        (await proposeBox.isChecked()) === false &&
+        /Propose next point/.test(await proposeRow.innerText()),
+    );
+    await shot('05a-propose-tickbox');
+    await proposeBox.check();
+    await page.waitForTimeout(160);
+    check(
+      'ticking it turns the ghost proposals on right away and remembers the choice',
+      (await ghostState()).length === 2 &&
+        (await page.evaluate(() => window.app.ghostPropose)) === true &&
+        (await page.evaluate(() => localStorage.getItem('loom.proposeNext.v1'))) === '1',
+    );
+    await page.locator('#pop-cancel').click(); // close the editor without changing the segment
+    await page.waitForTimeout(180);
+    gh = await ghostState();
+    check(
+      'after ticking, both ghost corners are proposed: straight on, and the corner using the heading against the sheet',
+      base.length === 2 &&
+        Math.abs(ax - 220) < 0.01 &&
+        Math.abs(ay - 250) < 0.01 &&
+        gh.length === 2 &&
+        gh[0].kind === 'straight' &&
+        Math.abs(gh[0].x - stX) < 0.01 &&
+        Math.abs(gh[0].y - stY) < 0.01 &&
+        Math.abs(gh[0].len - L) < 0.01 &&
+        gh[0].ang === 180 &&
+        gh[1].kind === 'corner' &&
+        Math.abs(gh[1].x - cnX) < 0.01 &&
+        Math.abs(gh[1].y - cnY) < 0.01 &&
+        Math.abs(gh[1].len - L) < 0.01 &&
+        Math.abs(gh[1].ang - hDeg) < 0.01 &&
+        Math.abs(gh[1].heading - 2 * hDeg) < 0.01,
+      JSON.stringify({ base, gh, hDeg }),
+    );
+    // pointing near the straight ghost snaps to it ("Same line")
+    await moveWorld(stX + 3, stY - 2);
+    await page.waitForTimeout(180);
+    sn = await snapNow();
+    check(
+      'pointing near the straight ghost snaps to it with a Same line label',
+      !!sn && sn.kind === 'ghost' && /Same line/.test(sn.label) && Math.abs(sn.x - stX) < 0.01 && Math.abs(sn.y - stY) < 0.01,
+      JSON.stringify(sn),
+    );
+    await shot('05b-ghost-straight');
+    // pointing near the corner ghost snaps to it ("Same corner · length · angle")
+    await moveWorld(cnX + 2, cnY - 2);
+    await page.waitForTimeout(180);
+    sn = await snapNow();
+    check(
+      'pointing near the corner ghost snaps to it with a Same corner label (length and angle)',
+      !!sn &&
+        sn.kind === 'ghost' &&
+        /Same corner/.test(sn.label) &&
+        sn.label.includes(`${L.toFixed(1)} mm`) &&
+        sn.label.includes(`${hDeg.toFixed(1)}°`) &&
+        Math.abs(sn.x - cnX) < 0.01 &&
+        Math.abs(sn.y - cnY) < 0.01,
+      JSON.stringify(sn),
+    );
+    await shot('05c-ghost-corner');
+    // tap near the corner ghost → the third point lands exactly on the ghost
+    await tapWorld(cnX + 2, cnY - 2);
+    await page.waitForTimeout(180);
+    let pts = await draftPts();
+    check(
+      'tapping near a ghost snaps the new corner exactly onto it (snapped, not rounded to the grid)',
+      !!pts && pts.length === 3 && Math.abs(pts[2][0] - cnX) < 0.01 && Math.abs(pts[2][1] - cnY) < 0.01,
+      JSON.stringify(pts),
+    );
+    // now a real corner exists: the corner ghost repeats the same turn (45°) and length again
+    gh = await ghostState();
+    const h2y = cnY + (cnY - by); // straight from C: C + (C − B)
+    const h3x = cnX + L * Math.cos(3 * h);
+    const h3y = cnY + L * Math.sin(3 * h);
+    check(
+      'with three points the corner ghost repeats the last corner (same length, same turn)',
+      gh.length === 2 &&
+        gh[0].kind === 'straight' &&
+        Math.abs(gh[0].x - cnX) < 0.01 &&
+        Math.abs(gh[0].y - h2y) < 0.01 &&
+        gh[1].kind === 'corner' &&
+        Math.abs(gh[1].x - h3x) < 0.01 &&
+        Math.abs(gh[1].y - h3y) < 0.01 &&
+        Math.abs(gh[1].ang - hDeg) < 0.01 &&
+        Math.abs(gh[1].len - L) < 0.01,
+      JSON.stringify({ gh, hDeg, h2y, h3x, h3y }),
+    );
+    // Escape cancels the draft; nothing was added to the sheet
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(160);
+    s = await state();
+    check('Escape cancels the ghost draft and leaves the sheet untouched', s.draft === null && s.items.length === 1, JSON.stringify({ draft: s.draft, n: s.items.length }));
+
+    // a horizontal first segment: both proposals coincide → only the straight ghost
+    await page.keyboard.press('p');
+    await tapWorld(100, 200);
+    await tapWorld(160, 200);
+    await page.waitForTimeout(180);
+    base = await draftPts();
+    [ax, ay] = base[0];
+    [bx, by] = base[1];
+    gh = await ghostState();
+    check(
+      'a horizontal first segment proposes only one ghost (straight on, same length)',
+      gh.length === 1 && gh[0].kind === 'straight' && Math.abs(gh[0].x - (bx + (bx - ax))) < 0.01 && Math.abs(gh[0].y - by) < 0.01,
+      JSON.stringify(gh),
+    );
+    // tap the straight ghost → snapped point; collinear points only propose straight on
+    await tapWorld(bx + (bx - ax) - 2, by + 2);
+    await page.waitForTimeout(180);
+    gh = await ghostState();
+    pts = await draftPts();
+    check(
+      'tapping the straight ghost adds the corner there; collinear points only propose straight on',
+      !!pts &&
+        pts.length === 3 &&
+        Math.abs(pts[2][0] - (bx + (bx - ax))) < 0.01 &&
+        Math.abs(pts[2][1] - by) < 0.01 &&
+        gh.length === 1 &&
+        gh[0].kind === 'straight' &&
+        Math.abs(gh[0].x - (bx + 2 * (bx - ax))) < 0.01 &&
+        Math.abs(gh[0].y - by) < 0.01,
+      JSON.stringify({ pts, gh }),
+    );
+    await shot('05d-ghost-collinear');
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(150);
+    await page.keyboard.press('v');
+    await page.waitForTimeout(100);
+    s = await state();
+    check(
+      'after cancelling, the sheet still has only the original polygon and the select tool is back',
+      s.draft === null && s.items.length === 1 && s.tool === 'select',
+      JSON.stringify({ n: s.items.length, tool: s.tool }),
+    );
 
     // ---------- line: finishes on the second tap, then edited precisely with expressions
     await page.keyboard.press('Escape');
@@ -631,6 +831,16 @@ const stages = {
       'inspector shows Base angle & Side for the triangle',
       (await page.locator('.gfield[data-geo="triang"]').count()) === 1 &&
         (await page.locator('.gfield[data-geo="triside"]').count()) === 1,
+    );
+    const triPanel = await page.locator('#panel').innerText();
+    check(
+      'triangle inspector keeps its notes short: no node tail, no triangle explanation',
+      !/at least 3 stay/.test(triPanel) &&
+        !/longest edge/i.test(triPanel) &&
+        !/resizes all three sides/i.test(triPanel) &&
+        !/base pill edits/i.test(triPanel) &&
+        /Double-click an edge to add a node there, or a node to remove it\./.test(triPanel),
+      triPanel.replace(/\n+/g, ' | ').slice(0, 160),
     );
     const triSideInp = page.locator('.gfield[data-geo="triside"] input');
     await triSideInp.fill('120');
@@ -1368,16 +1578,29 @@ const stages = {
     const filePath = await download.path();
     const exported = JSON.parse(fs.readFileSync(filePath, 'utf8'));
     check(
-      'saved project file has Loom format and writes a loom-*.json name',
-      exported.format === 'loom-project' && exported.version === 1 && exported.doc.items.length === 2 && exported.doc.layout.length === 4 && /^loom-\d{8}-\d{4}\.json$/.test(download.suggestedFilename()),
-      `${exported.format} ${exported.doc?.items?.length}/${exported.doc?.layout?.length} ${download.suggestedFilename()}`,
+      'saved project file is v2 with all sheets and keeps the v1 `doc` alias for older Loom builds',
+      exported.format === 'loom-project' &&
+        exported.version === 2 &&
+        Array.isArray(exported.sheets) &&
+        exported.sheets.length === 1 &&
+        exported.sheets[0].name === 'Sheet 1' &&
+        exported.sheets[0].doc.items.length === 2 &&
+        exported.sheets[0].doc.layout.length === 4 &&
+        typeof exported.active === 'string' &&
+        exported.doc.items.length === 2 &&
+        /^loom-\d{8}-\d{4}\.json$/.test(download.suggestedFilename()),
+      `${exported.format} v${exported.version} ${exported.sheets?.length} sheets ${download.suggestedFilename()}`,
     );
 
-    // New sheet, then import the exported file back through the menu
-    await page.getByRole('button', { name: 'Project menu' }).click();
-    await page.locator('.menurow', { hasText: 'New sheet' }).click();
-    await page.waitForTimeout(200);
-    check('New sheet clears the document', (await state()).items.length === 0);
+    // New sheet from the sheet bar (+) adds an empty Sheet 2, then import the exported one-sheet file back through the menu
+    await page.locator('.sheetbar .sheetadd').click();
+    await page.waitForTimeout(250);
+    let sNew = await state();
+    check(
+      'the + on the sheet bar adds an empty Sheet 2 and switches to it (Sheet 1 stays)',
+      sNew.items.length === 0 && sNew.sheets.length === 2 && sNew.sheet.name === 'Sheet 2' && sNew.sheets[0].items === 2,
+      JSON.stringify({ sheet: sNew.sheet.name, sheets: sNew.sheets.map((x) => `${x.name}:${x.items}`) }),
+    );
     await page.getByRole('button', { name: 'Project menu' }).click();
     const [chooser] = await Promise.all([
       page.waitForEvent('filechooser'),
@@ -1387,17 +1610,22 @@ const stages = {
     await page.waitForTimeout(500);
     let s = await state();
     check(
-      'Open project restores shapes and layout from the file',
-      s.items.length === 2 && s.layout.length === 4 && s.items.filter((i) => i.pattern).length === 2,
-      `${s.items.length}/${s.layout.length}`,
+      'Open project restores shapes and layout from the file (one sheet again)',
+      s.items.length === 2 && s.layout.length === 4 && s.items.filter((i) => i.pattern).length === 2 && s.sheets.length === 1,
+      `${s.items.length}/${s.layout.length}/${s.sheets.length}`,
     );
     await shot('25-imported');
     await page.keyboard.press('Control+z');
-    await page.waitForTimeout(200);
-    check('undo reverts opening a project', (await state()).items.length === 0);
+    await page.waitForTimeout(240);
+    s = await state();
+    check(
+      'undo reverts opening a project — both sheets are back',
+      s.sheets.length === 2 && s.sheets[0].items === 2 && s.sheets[1].items === 0 && s.items.length === 2,
+      JSON.stringify({ sheet: s.sheet.name, sheets: s.sheets.map((x) => `${x.name}:${x.items}`) }),
+    );
     await page.keyboard.press('Control+Shift+z');
-    await page.waitForTimeout(200);
-    check('redo brings the opened project back', (await state()).items.length === 2);
+    await page.waitForTimeout(240);
+    check('redo brings the opened project back', (await state()).items.length === 2 && (await state()).sheets.length === 1);
 
     // a file that is not a project is rejected without touching the sheet
     const badPath = path.join(OUT, 'not-a-project.json');
@@ -1413,6 +1641,596 @@ const stages = {
     check('invalid project file leaves the sheet untouched', s.items.length === 2);
     const toastText = await page.locator('#toasts').innerText();
     check('invalid project file explains itself', /does not contain a Loom project/.test(toastText), toastText.replace(/\n/g, ' | ').slice(0, 60));
+  },
+
+  async sheets() {
+    await fresh();
+    let s = await state();
+    check(
+      'a fresh project starts with one sheet tab ("Sheet 1") in the sheet bar',
+      s.sheets.length === 1 &&
+        s.sheets[0].name === 'Sheet 1' &&
+        s.sheet.name === 'Sheet 1' &&
+        (await page.locator('.sheetbar .sheettab').count()) === 1 &&
+        (await page.locator('.sheetbar .sheetbtn').innerText()).includes('Sheet 1'),
+      JSON.stringify(s.sheet),
+    );
+    await shot('32-sheetbar-one');
+
+    // example on Sheet 1
+    await page.getByRole('button', { name: 'Load an example' }).click();
+    await page.waitForTimeout(320);
+    s = await state();
+    check(
+      'the example fills Sheet 1 (2 shapes, 4 layout rows) and the tab shows its shape count',
+      s.items.length === 2 && s.layout.length === 4 && s.sheets.length === 1 &&
+        (await page.locator('.sheetbar .sheettab.on .sheetcount').innerText()) === '2',
+    );
+
+    // + adds a second sheet and switches to it
+    await page.locator('.sheetbar .sheetadd').click();
+    await page.waitForTimeout(280);
+    s = await state();
+    check(
+      'the + button adds "Sheet 2" and switches to it — empty, Sheet 1 untouched',
+      s.sheets.length === 2 &&
+        s.sheets.map((x) => x.name).join(',') === 'Sheet 1,Sheet 2' &&
+        s.sheet.name === 'Sheet 2' &&
+        s.items.length === 0 &&
+        s.layout.length === 0 &&
+        s.sheets[0].items === 2 &&
+        s.sheets[0].layout === 4,
+      JSON.stringify({ sheet: s.sheet.name, sheets: s.sheets.map((x) => `${x.name}:${x.items}/${x.layout}`) }),
+    );
+    check('the new sheet shares the work area size', s.sheets[1].w === s.sheets[0].w && s.sheets[1].h === s.sheets[0].h, JSON.stringify(s.sheets));
+    await shot('32a-sheetbar-two-empty');
+
+    // draw a line on Sheet 2 → it stays on Sheet 2 only
+    await page.locator('#palette button[data-tool="line"]').click();
+    await tapWorld(60, 300);
+    await tapWorld(160, 300);
+    await page.waitForTimeout(220);
+    s = await state();
+    check(
+      'drawing on Sheet 2 adds a shape there only (Sheet 1 keeps its 2 shapes)',
+      s.items.length === 1 && s.sheets[0].items === 2 && s.sheets[1].items === 1 && s.sheet.name === 'Sheet 2',
+      JSON.stringify(s.sheets.map((x) => `${x.name}:${x.items}`)),
+    );
+    // click the Sheet 1 tab → the example drawing + layout are back
+    await page.locator('.sheetbar .sheetbtn', { hasText: 'Sheet 1' }).click();
+    await page.waitForTimeout(280);
+    s = await state();
+    check(
+      'clicking the Sheet 1 tab switches back: the example drawing and layout are there, selection cleared',
+      s.sheet.name === 'Sheet 1' && s.items.length === 2 && s.layout.length === 4 && s.selection.length === 0,
+      JSON.stringify({ sheet: s.sheet.name, items: s.items.length, layout: s.layout.length }),
+    );
+    await shot('32b-sheetbar-sheet1');
+
+    // separate layout lists
+    await page.locator('#tabs button[data-section="layout"]').click();
+    await page.waitForTimeout(220);
+    check(
+      'Layout shows Sheet 1’s 4 rows',
+      (await state()).layout.length === 4 && (await page.locator('.entry').count()) === 4,
+    );
+    await page.locator('#tabs button[data-section="draw"]').click();
+    await page.waitForTimeout(200);
+
+    // laser connection is shared: connect the simulator on Sheet 1, switch to Sheet 2 → still connected
+    await page.locator('#tabs button[data-section="laser"]').click();
+    await page.waitForTimeout(260);
+    await page.getByRole('button', { name: 'Simulator', exact: true }).click();
+    await page.waitForFunction(() => !!window.app.grbl?.isConnected, null, { timeout: 8000 });
+    await page.locator('.sheetbar .sheetbtn', { hasText: 'Sheet 2' }).click();
+    await page.waitForTimeout(280);
+    s = await state();
+    check(
+      'switching sheets keeps the laser connection (one machine for the whole project)',
+      (await page.evaluate(() => !!window.app.grbl?.isConnected)) && s.sheet.name === 'Sheet 2' && s.layout.length === 0,
+      JSON.stringify({ sheet: s.sheet.name, layout: s.layout.length }),
+    );
+    await page.locator('#tabs button[data-section="draw"]').click();
+    await page.waitForTimeout(200);
+
+    // clipboard is shared across sheets
+    await tapWorld(110, 300); // the line on Sheet 2
+    await page.waitForTimeout(180);
+    s = await state();
+    check('the line on Sheet 2 is selected', s.selected === s.items[0].id && s.sheet.name === 'Sheet 2', JSON.stringify({ sel: s.selected }));
+    await page.keyboard.press('Control+c');
+    await page.keyboard.press('Control+v');
+    await page.waitForTimeout(240);
+    s = await state();
+    check('copy + paste on Sheet 2 works as usual', s.items.length === 2 && s.sheets[1].items === 2 && s.sheets[0].items === 2);
+    await page.keyboard.press('Control+c'); // clipboard now holds the pasted line
+    await page.locator('.sheetbar .sheetbtn', { hasText: 'Sheet 1' }).click();
+    await page.waitForTimeout(260);
+    await page.keyboard.press('Control+v');
+    await page.waitForTimeout(260);
+    s = await state();
+    check(
+      'the clipboard is shared: pasting on Sheet 1 adds the copied line there (Sheet 2 unchanged)',
+      s.sheet.name === 'Sheet 1' && s.items.length === 3 && s.items[2].kind === 'line' && s.sheets[1].items === 2 && s.selection.length === 1,
+      JSON.stringify({ s1: s.items.length, s2: s.sheets[1].items }),
+    );
+    await page.keyboard.press('Control+z');
+    await page.waitForTimeout(240);
+    s = await state();
+    check('undo on Sheet 1 removes the pasted shape only there', s.items.length === 2 && s.sheets[1].items === 2);
+
+    // rename via double-click on the active tab
+    await page.locator('.sheetbar .sheettab.on .sheetbtn').dblclick();
+    await page.waitForTimeout(220);
+    check(
+      'double-clicking the active sheet tab opens the Rename sheet dialog',
+      (await page.locator('.modal h2').innerText()) === 'Rename sheet',
+    );
+    await page.locator('.modal input[data-sheetname]').fill('Front panel');
+    await page.locator('.modal .dialog-actions .btn.primary').click();
+    await page.waitForTimeout(300);
+    s = await state();
+    check(
+      'the sheet is renamed to "Front panel" and the tab shows the new name',
+      s.sheet.name === 'Front panel' &&
+        s.sheets[0].name === 'Front panel' &&
+        (await page.locator('.sheetbar .sheettab.on .sheetname').innerText()) === 'Front panel',
+      s.sheets.map((x) => x.name).join(','),
+    );
+    await shot('32c-sheet-renamed');
+
+    // duplicate via the project menu → copy lands right after and becomes active
+    await page.getByRole('button', { name: 'Project menu' }).click();
+    await page.waitForTimeout(150);
+    const projTitles = await page.locator('.modal .menurow b').allTextContents();
+    check(
+      'project menu keeps sheet + project actions and How to use — Load an example, New sheet and Delete sheet are gone',
+      ['Save project', 'Export SVG…', 'Open project…', 'Duplicate sheet', 'Rename sheet…', 'New project', 'How to use'].every((t) =>
+        projTitles.includes(t),
+      ) &&
+        !projTitles.some((t) => ['Load an example', 'New sheet', 'Delete sheet'].includes(t)),
+      projTitles.join(','),
+    );
+    await page.locator('.modal .menurow').filter({ has: page.locator('b', { hasText: /^Duplicate sheet$/ }) }).click();
+    await page.waitForTimeout(320);
+    s = await state();
+    check(
+      'Duplicate sheet copies drawing + layout as "Front panel copy" right after it and switches to the copy',
+      s.sheets.length === 3 &&
+        s.sheets.map((x) => x.name).join(',') === 'Front panel,Front panel copy,Sheet 2' &&
+        s.sheet.name === 'Front panel copy' &&
+        s.items.length === 2 &&
+        s.layout.length === 4,
+      JSON.stringify(s.sheets.map((x) => `${x.name}:${x.items}/${x.layout}`)),
+    );
+    // the copy is independent: delete the circle on the copy, the original keeps 2 shapes
+    await tapWorld(320, 320);
+    await page.waitForTimeout(180);
+    await page.keyboard.press('Delete');
+    await page.waitForTimeout(260);
+    s = await state();
+    check(
+      'the duplicated sheet is independent (deleting on the copy leaves the original at 2 shapes)',
+      s.sheets[1].items === 1 && s.sheets[1].layout === 2 && s.sheets[0].items === 2 && s.sheets[0].layout === 4 && s.items.length === 1,
+      JSON.stringify(s.sheets.map((x) => `${x.name}:${x.items}/${x.layout}`)),
+    );
+    await shot('32d-sheet-duplicated');
+
+    // × on the active tab deletes the sheet → neighbour becomes active
+    await page.locator('.sheetbar .sheettab.on .sheetx').click();
+    await page.waitForTimeout(320);
+    s = await state();
+    check(
+      'the × on the active tab deletes it and switches to a neighbour',
+      s.sheets.length === 2 && s.sheets.map((x) => x.name).join(',') === 'Front panel,Sheet 2' && s.sheet.name === 'Sheet 2',
+      JSON.stringify({ sheets: s.sheets.map((x) => x.name), active: s.sheet.name }),
+    );
+    await page.keyboard.press('Control+z');
+    await page.waitForTimeout(280);
+    s = await state();
+    check(
+      'undo restores the deleted sheet in place (Undo brings it back)',
+      s.sheets.length === 3 && s.sheets[1].name === 'Front panel copy' && s.sheets[1].items === 1,
+      JSON.stringify(s.sheets.map((x) => x.name)),
+    );
+    await page.keyboard.press('Control+Shift+z');
+    await page.waitForTimeout(280);
+
+    // shared work area: change it in Laser → applies to every sheet
+    await page.locator('#tabs button[data-section="laser"]').click();
+    await page.waitForTimeout(280);
+    const widthField = page.locator('.gfield', { hasText: 'Width' }).locator('input.num');
+    await widthField.fill('320');
+    await widthField.press('Enter');
+    await page.waitForTimeout(220);
+    await page.evaluate(() => (document.activeElement instanceof HTMLElement ? document.activeElement.blur() : null));
+    await page.waitForTimeout(120);
+    s = await state();
+    check(
+      'changing the work area in Laser applies to every sheet (shared 320 mm width)',
+      s.sheets.length === 2 && s.sheets.every((x) => x.w === 320 && x.h === 400),
+      JSON.stringify(s.sheets.map((x) => `${x.w}x${x.h}`)),
+    );
+    check(
+      'Sheet 2 has its own (empty) layout while Front panel keeps its 4 rows',
+      s.sheet.name === 'Sheet 2' && s.layout.length === 0 && s.sheets[0].layout === 4 && s.sheets[1].layout === 0,
+      JSON.stringify({ active: s.sheet.name, layout: s.layout.length, all: s.sheets.map((x) => x.layout) }),
+    );
+    await shot('32e-sheet2-laser-empty');
+
+    // persistence: reload → sheets, names, active sheet and work area survive
+    await page.reload({ waitUntil: 'load' });
+    await page.waitForFunction(() => !!window.app);
+    await page.waitForTimeout(420);
+    s = await state();
+    check(
+      'after a reload the project still has both sheets, names, active sheet and shared work area',
+      s.sheets.length === 2 &&
+        s.sheet.name === 'Sheet 2' &&
+        s.sheets.map((x) => x.name).join(',') === 'Front panel,Sheet 2' &&
+        s.sheets.every((x) => x.w === 320 && x.h === 400) &&
+        s.sheets[0].items === 2 &&
+        s.sheets[0].layout === 4,
+      JSON.stringify({ active: s.sheet.name, sheets: s.sheets.map((x) => `${x.name}:${x.items}/${x.layout}/${x.w}`) }),
+    );
+    await page.locator('#tabs button[data-section="draw"]').click();
+    await page.waitForTimeout(220);
+    await shot('32f-sheet-reloaded');
+
+    // project save/open round-trips every sheet and the active one
+    await page.getByRole('button', { name: 'Project menu' }).click();
+    const [dl] = await Promise.all([
+      page.waitForEvent('download'),
+      page.locator('.menurow', { hasText: 'Save project' }).click(),
+    ]);
+    const savedPath = await dl.path();
+    const saved = JSON.parse(fs.readFileSync(savedPath, 'utf8'));
+    check(
+      'Save project writes v2 with both sheets (names, drawings, layouts) and the active sheet id',
+      saved.version === 2 &&
+        saved.sheets.length === 2 &&
+        saved.sheets.map((x) => x.name).join(',') === 'Front panel,Sheet 2' &&
+        saved.sheets[0].doc.items.length === 2 &&
+        saved.sheets[0].doc.layout.length === 4 &&
+        saved.sheets[1].doc.items.length === 2 &&
+        saved.sheets[1].doc.layout.length === 0 &&
+        saved.active === saved.sheets[1].id &&
+        saved.doc.items.length === 2 &&
+        saved.doc.layout.length === 0, // v1 alias = the active sheet (Sheet 2)
+      JSON.stringify({ v: saved.version, names: saved.sheets.map((x) => x.name), active: saved.active }),
+    );
+    // New project → one empty sheet (work area kept); then open the saved file back
+    await page.getByRole('button', { name: 'Project menu' }).click();
+    await page.locator('.modal .menurow').filter({ has: page.locator('b', { hasText: /^New project$/ }) }).click();
+    await page.waitForTimeout(300);
+    s = await state();
+    check(
+      'New project resets to one empty "Sheet 1" and keeps the work area size',
+      s.sheets.length === 1 && s.sheet.name === 'Sheet 1' && s.items.length === 0 && s.layout.length === 0 && s.sheets[0].w === 320,
+      JSON.stringify(s.sheets),
+    );
+    await page.getByRole('button', { name: 'Project menu' }).click();
+    const [ch] = await Promise.all([
+      page.waitForEvent('filechooser'),
+      page.locator('.menurow', { hasText: 'Open project' }).click(),
+    ]);
+    await ch.setFiles(savedPath);
+    await page.waitForTimeout(520);
+    s = await state();
+    check(
+      'Open project restores both sheets and the sheet that was active',
+      s.sheets.length === 2 &&
+        s.sheet.name === 'Sheet 2' &&
+        s.sheets[0].name === 'Front panel' &&
+        s.sheets[0].items === 2 &&
+        s.sheets[0].layout === 4 &&
+        s.sheets[0].w === 320,
+      JSON.stringify({ active: s.sheet.name, sheets: s.sheets.map((x) => x.name) }),
+    );
+    await shot('32g-project-opened');
+
+    // an older v1 single-sheet project file still opens as one sheet
+    const v1Path = path.join(OUT, 'legacy-v1-project.json');
+    fs.writeFileSync(
+      v1Path,
+      JSON.stringify({
+        format: 'loom-project',
+        version: 1,
+        doc: {
+          sheet: { w: 410, h: 400 },
+          items: [{ id: 'c1', kind: 'circle', name: 'Old Circle', points: [{ x: 200, y: 200 }], radius: 40 }],
+          layout: [],
+          counters: { polygon: 0, circle: 1, line: 0, text: 0 },
+        },
+      }),
+    );
+    await page.getByRole('button', { name: 'Project menu' }).click();
+    const [ch2] = await Promise.all([
+      page.waitForEvent('filechooser'),
+      page.locator('.menurow', { hasText: 'Open project' }).click(),
+    ]);
+    await ch2.setFiles(v1Path);
+    await page.waitForTimeout(520);
+    s = await state();
+    check(
+      'an older v1 single-sheet project file opens as one sheet ("Sheet 1")',
+      s.sheets.length === 1 && s.sheet.name === 'Sheet 1' && s.items.length === 1 && s.items[0].name === 'Old Circle',
+      JSON.stringify({ sheets: s.sheets.map((x) => x.name), items: s.items.map((i) => i.name) }),
+    );
+
+    // the last sheet cannot be deleted: a single sheet shows no ×, and the guard refuses with a notice
+    check('with one sheet there is no × delete button on its tab', (await page.locator('.sheetbar .sheetx').count()) === 0);
+    await page.evaluate(() => window.app.removeSheet(window.app.activeSheet().id));
+    await page.waitForTimeout(260);
+    s = await state();
+    const lastToast = await page.locator('#toasts').innerText();
+    check(
+      'the last sheet cannot be deleted — the project keeps at least one sheet',
+      s.sheets.length === 1 && /at least one sheet/.test(lastToast),
+      lastToast.replace(/\n/g, ' | ').slice(0, 90),
+    );
+  },
+
+  async help() {
+    await fresh();
+    await page.getByRole('button', { name: 'Load an example' }).click();
+    await page.waitForTimeout(300);
+
+    // How to use button at the bottom of the Draw panel
+    const helpPin = async (section) =>
+      page.evaluate((section) => {
+        const p = document.getElementById('panel').getBoundingClientRect();
+        const b = document.querySelector(`.panel .panel-help button[data-help="${section}"]`).getBoundingClientRect();
+        return {
+          panelTop: Math.round(p.top),
+          panelBottom: Math.round(p.bottom),
+          btnTop: Math.round(b.top),
+          btnBottom: Math.round(b.bottom),
+          gap: Math.round(p.bottom - b.bottom),
+          visible: b.top >= p.top - 1 && b.bottom <= p.bottom + 1,
+        };
+      }, section);
+    const pinDraw = await helpPin('draw');
+    check(
+      'How to use is pinned to the bottom of the Draw panel (short content pushes it down)',
+      pinDraw.visible && pinDraw.gap >= 0 && pinDraw.gap <= 24,
+      JSON.stringify(pinDraw),
+    );
+    const drawHelp = page.locator('.panel .panel-help button[data-help="draw"]');
+    check(
+      'Draw panel ends with a How to use button',
+      (await drawHelp.count()) === 1 && /How to use/.test(await drawHelp.innerText()),
+    );
+    await page.evaluate(() => {
+      const p = document.getElementById('panel');
+      p.scrollTop = p.scrollHeight;
+    });
+    await page.waitForTimeout(120);
+    await shot('33-draw-help-button');
+    await drawHelp.click();
+    await page.waitForTimeout(220);
+    check(
+      'How to use opens the guide on the Draw tab',
+      (await page.locator('.modal h2').innerText()) === 'How to use' &&
+        (await page.locator('.help .helptabs button.on').innerText()) === 'Draw',
+    );
+    const drawHelpText = await page.locator('.help-body').innerText();
+    check(
+      'Draw guide is short and structured: shapes, editing, multi-select, pattern, sheets',
+      ['Make a shape', 'Select and edit', 'Several shapes at once', 'String pattern', 'Sheets'].every((t) => drawHelpText.includes(t)) &&
+        /selection box/.test(drawHelpText) &&
+        /same position/.test(drawHelpText),
+      String(drawHelpText.length),
+    );
+    await shot('33a-help-draw');
+    // switch tabs inside the dialog
+    await page.locator('.help .helptabs button', { hasText: 'Layout' }).click();
+    await page.waitForTimeout(160);
+    const layoutHelpText = await page.locator('.help-body').innerText();
+    check(
+      'the guide switches to Layout: add rows, each row, order & pauses, batch edits',
+      (await page.locator('.help .helptabs button.on').innerText()) === 'Layout' &&
+        ['Add rows', 'Each row', 'Order and pauses', 'Change several rows at once'].every((t) => layoutHelpText.includes(t)),
+    );
+    await shot('33b-help-layout');
+    await page.locator('.help .helptabs button', { hasText: 'Laser' }).click();
+    await page.waitForTimeout(160);
+    const laserHelpText = await page.locator('.help-body').innerText();
+    check(
+      'the guide switches to Laser: connect, position, test first, plot, work area and the safety line',
+      (await page.locator('.help .helptabs button.on').innerText()) === 'Laser' &&
+        ['Connect', 'Position and origin', 'Test first', 'Plot', 'Work area'].every((t) => laserHelpText.includes(t)) &&
+        /Class 4 laser/.test(laserHelpText) &&
+        /goggles/.test(laserHelpText),
+    );
+    await shot('33c-help-laser');
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(160);
+    check('Escape closes the guide', await page.locator('.modal-backdrop').isHidden());
+
+    // the button at the bottom of Layout opens directly on the Layout tab
+    await page.locator('#tabs button[data-section="layout"]').click();
+    await page.waitForTimeout(240);
+    const layoutHelp = page.locator('.panel .panel-help button[data-help="layout"]');
+    await layoutHelp.scrollIntoViewIfNeeded();
+    check('Layout panel ends with a How to use button', (await layoutHelp.count()) === 1);
+    await layoutHelp.click();
+    await page.waitForTimeout(220);
+    check(
+      'the Layout button opens the guide on the Layout tab',
+      (await page.locator('.modal h2').innerText()) === 'How to use' &&
+        (await page.locator('.help .helptabs button.on').innerText()) === 'Layout',
+    );
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(160);
+
+    // Laser panel footer button opens on Laser
+    await page.locator('#tabs button[data-section="laser"]').click();
+    await page.waitForTimeout(260);
+    await page.evaluate(() => {
+      document.getElementById('panel').scrollTop = 0;
+    });
+    const pinLaserTop = await helpPin('laser');
+    check(
+      'How to use scrolls away with the long Laser panel: not pinned while scrolled to the top',
+      !pinLaserTop.visible && pinLaserTop.btnTop > pinLaserTop.panelBottom,
+      JSON.stringify(pinLaserTop),
+    );
+    await page.evaluate(() => {
+      const p = document.getElementById('panel');
+      p.scrollTop = p.scrollHeight;
+    });
+    await page.waitForTimeout(160);
+    const pinLaser = await helpPin('laser');
+    check(
+      'scrolled to the end of the Laser panel, How to use sits at the bottom',
+      pinLaser.visible && pinLaser.gap >= 0 && pinLaser.gap <= 24,
+      JSON.stringify(pinLaser),
+    );
+    await shot('33d-help-at-bottom');
+    const laserHelp = page.locator('.panel .panel-help button[data-help="laser"]');
+    await laserHelp.scrollIntoViewIfNeeded();
+    check('Laser panel ends with a How to use button', (await laserHelp.count()) === 1);
+    await laserHelp.click();
+    await page.waitForTimeout(220);
+    check(
+      'the Laser button opens the guide on the Laser tab',
+      (await page.locator('.modal h2').innerText()) === 'How to use' &&
+        (await page.locator('.help .helptabs button.on').innerText()) === 'Laser',
+    );
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(160);
+
+    // Project menu → How to use opens the guide on the current tab
+    await page.getByRole('button', { name: 'Project menu' }).click();
+    await page.waitForTimeout(150);
+    const menuTitles = await page.locator('.modal .menurow b').allTextContents();
+    check(
+      'project menu drops Load an example, New sheet and Delete sheet, and offers How to use',
+      menuTitles.includes('How to use') &&
+        !menuTitles.some((t) => ['Load an example', 'New sheet', 'Delete sheet'].includes(t)),
+      menuTitles.join(','),
+    );
+    await page.locator('.modal .menurow').filter({ has: page.locator('b', { hasText: /^How to use$/ }) }).click();
+    await page.waitForTimeout(240);
+    check(
+      'Project menu → How to use opens the guide on the current tab (Laser)',
+      !(await page.locator('.modal-backdrop').isHidden()) &&
+        (await page.locator('.modal h2').innerText()) === 'How to use' &&
+        (await page.locator('.help .helptabs button.on').innerText()) === 'Laser',
+    );
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(150);
+
+    // single-shape duplicate + paste toasts and same-position copies
+    await page.locator('#tabs button[data-section="draw"]').click();
+    await page.waitForTimeout(240);
+    await tapWorld(85, 100); // select Polygon 1
+    await page.waitForTimeout(180);
+    const polyBefore = (await state()).items.find((i) => i.kind === 'polygon');
+    await page.keyboard.press('Control+d');
+    await page.waitForTimeout(260);
+    let s = await state();
+    check(
+      'single-shape duplicate lands on the original and toasts its new name',
+      /Duplicated Polygon 2 — same position/.test(await page.locator('#toasts').innerText()) &&
+        JSON.stringify(s.items.find((i) => i.name === 'Polygon 2')?.points) === JSON.stringify(polyBefore.points),
+      (await page.locator('#toasts').innerText()).replace(/\n/g, ' / '),
+    );
+    await page.keyboard.press('Control+c');
+    await page.waitForTimeout(120);
+    await page.keyboard.press('Control+v');
+    await page.waitForTimeout(260);
+    s = await state();
+    check(
+      'single-shape paste lands on the original and toasts its new name',
+      /Pasted Polygon 3 — same position/.test(await page.locator('#toasts').innerText()) &&
+        JSON.stringify(s.items.find((i) => i.name === 'Polygon 3')?.points) === JSON.stringify(polyBefore.points),
+      (await page.locator('#toasts').innerText()).replace(/\n/g, ' / '),
+    );
+
+    // ---------- the last edited string pattern becomes the default for new shapes
+    await tapWorld(266, 236); // select the example circle (already has a pattern)
+    await page.waitForTimeout(220);
+    s = await state();
+    check('example circle selected for the remembered pattern test', s.selected === s.items.find((i) => i.kind === 'circle').id);
+    // edit: Rose style, Fractional T on, T 7.5, N 77, Rotate 90, Bleed 2
+    await page.locator('.seg.weavestyle button', { hasText: 'Rose' }).click();
+    await page.waitForTimeout(200);
+    await page.locator('.switch', { hasText: 'Fractional T' }).click();
+    await page.waitForTimeout(180);
+    const tInp = page.locator('.field', { hasText: 'Petals T' }).locator('input.num');
+    await tInp.fill('7.5');
+    await tInp.press('Enter');
+    await page.waitForTimeout(140);
+    const nInp = page.locator('.field', { hasText: 'Number of strings' }).locator('input.num');
+    await nInp.fill('77');
+    await nInp.press('Enter');
+    await page.waitForTimeout(140);
+    const rotInp = page.locator('.field', { hasText: 'Rotate' }).locator('input.num');
+    await rotInp.fill('90');
+    await rotInp.press('Enter');
+    await page.waitForTimeout(140);
+    const bleedInp = page.locator('.field', { hasText: 'Bleed' }).locator('input.num');
+    await bleedInp.fill('2');
+    await bleedInp.press('Enter');
+    await page.waitForTimeout(200);
+    await page.evaluate(() => (document.activeElement instanceof HTMLElement ? document.activeElement.blur() : null));
+    s = await state();
+    const edited = s.items.find((i) => i.kind === 'circle').pattern;
+    check(
+      'the circle pattern was edited to Rose · N 77 · T 7.5 (fractional) · Rotate 90° · Bleed 2',
+      edited.style === 'rose' &&
+        edited.n === 77 &&
+        edited.t === 7.5 &&
+        edited.float === true &&
+        Math.abs(edited.phase - 0.25) < 1e-9 &&
+        edited.margin === 2,
+      JSON.stringify(edited),
+    );
+    const storedPat = await page.evaluate(() => JSON.parse(localStorage.getItem('loom.pattern.v1') || 'null'));
+    check(
+      'the edited pattern is remembered in localStorage',
+      !!storedPat &&
+        storedPat.style === 'rose' &&
+        storedPat.n === 77 &&
+        storedPat.t === 7.5 &&
+        storedPat.float === true &&
+        storedPat.margin === 2 &&
+        Math.abs(storedPat.phase - 0.25) < 1e-9,
+      JSON.stringify(storedPat),
+    );
+    // a polygon: switch its pattern off and on again → the new pattern is the last edited one
+    await tapWorld(85, 100);
+    await page.waitForTimeout(220);
+    s = await state();
+    const polyForPat = s.items.find((i) => i.id === s.selected);
+    check(
+      'a patterned polygon is selected',
+      !!polyForPat && polyForPat.kind === 'polygon' && !!polyForPat.pattern,
+      JSON.stringify(polyForPat && { id: polyForPat.id, pattern: polyForPat.pattern }),
+    );
+    await page.locator('.label .switch').click(); // pattern off
+    await page.waitForTimeout(240);
+    s = await state();
+    check('switching the polygon pattern off clears it', s.items.find((i) => i.id === polyForPat.id).pattern === null);
+    await page.locator('.label .switch').click(); // pattern on again → remembered pattern
+    await page.waitForTimeout(240);
+    s = await state();
+    const polyPat = s.items.find((i) => i.id === polyForPat.id).pattern;
+    check(
+      'switching String pattern on again starts from the last edited pattern (Rose · 77 · 7.5 · 90° · 2 mm)',
+      !!polyPat &&
+        polyPat.style === 'rose' &&
+        polyPat.n === 77 &&
+        polyPat.t === 7.5 &&
+        polyPat.float === true &&
+        Math.abs(polyPat.phase - 0.25) < 1e-9 &&
+        polyPat.margin === 2,
+      JSON.stringify(polyPat),
+    );
+    await page.evaluate(() => (document.activeElement instanceof HTMLElement ? document.activeElement.blur() : null));
+    await shot('33e-remembered-pattern');
   },
 
   async text() {
@@ -2069,11 +2887,14 @@ const stages = {
       JSON.stringify(s.selection),
     );
     check(
-      'duplicates are named Circle 2 / Polygon 2 and offset +10, −10 mm',
-      s.items.find((i) => i.kind === 'circle' && i.id !== cId).points[0][0] === 276 &&
-        s.items.find((i) => i.kind === 'circle' && i.id !== cId).points[0][1] === 226 &&
-        s.items.find((i) => i.kind === 'polygon' && i.id !== pId).name === 'Polygon 2',
-      s.items.map((i) => i.name).join(','),
+      'duplicates are named Circle 2 / Polygon 2, sit in the exact same position, and a toast confirms it',
+      s.items.find((i) => i.kind === 'circle' && i.id !== cId).points[0][0] === 266 &&
+        s.items.find((i) => i.kind === 'circle' && i.id !== cId).points[0][1] === 236 &&
+        JSON.stringify(s.items.find((i) => i.kind === 'polygon' && i.id !== pId).points) ===
+          JSON.stringify(s.items.find((i) => i.kind === 'polygon' && i.id === pId).points) &&
+        s.items.find((i) => i.kind === 'polygon' && i.id !== pId).name === 'Polygon 2' &&
+        /Duplicated 2 shapes — same position/.test(await page.locator('#toasts').innerText()),
+      `${s.items.map((i) => i.name).join(',')} | ${(await page.locator('#toasts').innerText()).replace(/\n/g, ' / ')}`,
     );
     await page.keyboard.press('Control+z');
     await page.waitForTimeout(200);
@@ -2088,11 +2909,15 @@ const stages = {
     await page.waitForTimeout(220);
     s = await state();
     check(
-      'Ctrl+V pastes both shapes (new copies selected, offset +10, −10)',
+      'Ctrl+V pastes both shapes in the exact same position (new copies selected) with a toast',
       s.items.length === 4 &&
         s.selection.length === 2 &&
         s.selection.every((id) => id !== cId && id !== pId) &&
-        s.items.find((i) => i.kind === 'circle' && i.id !== cId).points[0][0] === 276,
+        s.items.find((i) => i.kind === 'circle' && i.id !== cId).points[0][0] === 266 &&
+        s.items.find((i) => i.kind === 'circle' && i.id !== cId).points[0][1] === 236 &&
+        JSON.stringify(s.items.find((i) => i.kind === 'polygon' && i.id !== pId).points) ===
+          JSON.stringify(s.items.find((i) => i.kind === 'polygon' && i.id === pId).points) &&
+        /Pasted 2 shapes — same position/.test(await page.locator('#toasts').innerText()),
       JSON.stringify({ n: s.items.length, sel: s.selection }),
     );
     await page.keyboard.press('Control+z');
@@ -2125,19 +2950,34 @@ const stages = {
     await page.waitForTimeout(180);
     s = await state();
     check('single shape: To front moves the circle above the polygon', s.items[0].id === pId && s.items[1].id === cId, s.items.map((i) => i.name).join(','));
+    check(
+      'To front shows a toast naming the shape',
+      /Circle 1 brought to front/.test(await page.locator('#toasts').innerText()),
+      (await page.locator('#toasts').innerText()).replace(/\n/g, ' / '),
+    );
+    await page.getByRole('button', { name: 'To front', exact: true }).click();
+    await page.waitForTimeout(180);
+    check(
+      'To front on a shape that is already on top says so',
+      /Circle 1 is already at the front/.test(await page.locator('#toasts').innerText()),
+      (await page.locator('#toasts').innerText()).replace(/\n/g, ' / '),
+    );
     await page.getByRole('button', { name: 'To back', exact: true }).click();
     await page.waitForTimeout(180);
     s = await state();
     check('single shape: To back sends the circle underneath again', s.items[0].id === cId && s.items[1].id === pId, s.items.map((i) => i.name).join(','));
-    // duplicate the circle to get a third shape: [c1, c2, p]
+    check(
+      'To back shows a toast naming the shape',
+      /Circle 1 sent to back/.test(await page.locator('#toasts').innerText()),
+      (await page.locator('#toasts').innerText()).replace(/\n/g, ' / '),
+    );
+    // duplicate the circle to get a third shape: [c1, c2, p]. The copy (c2) sits exactly on c1 and is selected.
     await page.keyboard.press('Control+d');
     await page.waitForTimeout(220);
     s = await state();
     const c2Id = s.selection[0];
     check('duplicate adds Circle 2 right above Circle 1', s.items.length === 3 && s.items[0].id === cId && s.items[1].id === c2Id && s.items[2].id === pId, s.items.map((i) => i.name).join(','));
-    // select c1 + polygon (Ctrl-click): doc order [c1, p]. (190,312) is inside Circle 1 but clear of Circle 2.
-    await tapWorld(190, 312);
-    await page.waitForTimeout(140);
+    // add the polygon to the selection (Ctrl-click): selected in doc order [c2, p]
     await page.keyboard.down('Control');
     await tapWorld(85, 100);
     await page.keyboard.up('Control');
@@ -2147,16 +2987,26 @@ const stages = {
     s = await state();
     check(
       'multi To back keeps relative order and puts both below the rest',
-      s.items.map((i) => i.id).join(',') === [cId, pId, c2Id].join(','),
+      s.items.map((i) => i.id).join(',') === [c2Id, pId, cId].join(','),
       s.items.map((i) => i.name).join(','),
+    );
+    check(
+      'multi To back shows a toast with the count',
+      /2 shapes sent to back/.test(await page.locator('#toasts').innerText()),
+      (await page.locator('#toasts').innerText()).replace(/\n/g, ' / '),
     );
     await page.getByRole('button', { name: 'To front', exact: true }).click();
     await page.waitForTimeout(180);
     s = await state();
     check(
       'multi To front keeps relative order and puts both above the rest',
-      s.items.map((i) => i.id).join(',') === [c2Id, cId, pId].join(','),
+      s.items.map((i) => i.id).join(',') === [cId, c2Id, pId].join(','),
       s.items.map((i) => i.name).join(','),
+    );
+    check(
+      'multi To front shows a toast with the count',
+      /2 shapes brought to front/.test(await page.locator('#toasts').innerText()),
+      (await page.locator('#toasts').innerText()).replace(/\n/g, ' / '),
     );
     await shot('31f-multi-z-order');
 
@@ -2465,6 +3315,14 @@ const stages = {
     s = await state();
     const nodePoly = s.items.find((i) => i.kind === 'polygon');
     check('example polygon starts with 4 nodes', nodePoly.n === 4 && s.selected === nodePoly.id, String(nodePoly.n));
+    const polyNote = await page.locator('#panel').innerText();
+    check(
+      'every polygon keeps the short Add node note (no minimum / longest-edge text)',
+      /Double-click an edge to add a node there, or a node to remove it\./.test(polyNote) &&
+        !/at least 3 stay/.test(polyNote) &&
+        !/longest edge/i.test(polyNote),
+      polyNote.replace(/\n+/g, ' | ').slice(0, 180),
+    );
     // double-click the middle of the bottom edge (42,52)→(140,44): midpoint (91,48)
     await page.waitForTimeout(520); // the selection tap must not pair with the double-click
     const edgeMid = await worldPos(91, 48);
@@ -2731,6 +3589,12 @@ const stages = {
       return { lastRight: Math.round(last.right), vw: window.innerWidth, sw: t.scrollWidth, cw: t.clientWidth };
     });
     check('mobile top bar fits 390 px', overflow.lastRight <= overflow.vw && overflow.sw <= overflow.cw, JSON.stringify(overflow));
+    const sb = await page.evaluate(() => {
+      const b = document.getElementById('sheetbar');
+      const r = b.getBoundingClientRect();
+      return { left: Math.round(r.left), right: Math.round(r.right), vw: window.innerWidth, sw: b.scrollWidth, cw: b.clientWidth };
+    });
+    check('mobile sheet bar fits 390 px', sb.left >= 0 && sb.right <= sb.vw && sb.sw <= sb.cw, JSON.stringify(sb));
     await shot('21-mobile-empty');
     await page.getByRole('button', { name: 'Load an example' }).click();
     await page.waitForTimeout(400);

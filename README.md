@@ -40,7 +40,41 @@ creating the repo, pushing and switching Pages on are in [DEPLOY.md](DEPLOY.md).
 
 The canvas is your work area in **millimetres**, origin at the bottom-left,
 +Y up — the same frame GRBL uses. What you see is where the laser fires. The
-work-area size is editable at the bottom of the **Laser** section.
+work-area size is editable at the bottom of the **Laser** section; it is
+shared by every sheet in the project.
+
+## Sheets — several runs in one project
+
+A project holds **one or more sheets**. All sheets share the same **work
+area** (machine bed size) and the same **laser connection**, but each sheet
+has its own **drawing** and its own **laser layout list** — handy when one
+project needs several runs with different content.
+
+The **sheet bar** under the top bar shows a tab per sheet with its name and
+shape count:
+
+- **Click** a tab to switch sheets. The view stays where it is (same bed),
+  and the selection / ticked layout rows reset.
+- **+** adds a new empty sheet ("Sheet 2", "Sheet 3" …) and switches to it.
+- **×** on the active tab deletes that sheet and switches to a neighbour — a
+  project always keeps at least one sheet.
+- **Double-click** the active tab (or use the project menu's **Rename
+  sheet…**) to give it a name.
+- The project menu also has **Duplicate sheet** (copies the active sheet's
+  drawing + layout into a new sheet right after it and switches there) and
+  **New project** (back to one empty sheet on the same work area). On an empty
+  sheet the Draw panel also offers **Load an example** (fills this sheet) and
+  **New sheet**.
+
+Shared on purpose: the **work area size** (change it in Laser and every sheet
+follows), the laser connection, the **clipboard** (copy on one sheet, paste
+on another) and the undo history — **Undo / Redo** also covers adding,
+deleting, renaming and duplicating sheets, but Ctrl+Z never switches tabs by
+itself. Drawing, layout rows, shape names/counters and selection are per
+sheet. Everything (all sheets plus the active one) autosaves to
+`localStorage` and is part of **Save project** / **Open project…**; older
+single-sheet project files open as one sheet. A plot, frame or trace job
+always uses the active sheet's layout.
 
 ## Draw
 
@@ -57,6 +91,17 @@ wheel / pinch to zoom; the magnet button toggles catching (snapping).
   same angle on the other side of the previous segment. Tap the first point (a
   ring marks it and a dotted preview line runs back to it) or **Close shape** /
   Enter to finish; Backspace removes the last point.
+  - **Ghost corners** (*on demand*) — tick **Propose next point** in the pill
+    editor (tap the pill on the last line while drawing; off by default,
+    remembered in `loom.proposeNext.v1`). Once a segment exists, faint ghost
+    points then propose the next corner, connected to the last point by a
+    dotted guide: one **straight on** (same length and heading as the last
+    segment) and one **repeating the last corner** (same segment length and
+    the same turn — with only the first segment its heading against the
+    sheet’s +X axis is the previous angle). They coincide on a horizontal
+    first segment, and a proposal landing on an existing point is left out.
+    Point near a ghost and it snaps (a label shows *Same line* / *Same corner ·
+    length · angle*); click or tap there to place the corner exactly.
 - **Square · Rectangle · Triangle** — tap two corners. Square takes its side
   from the larger delta toward the second corner; Rectangle spans both corners;
   Triangle is equilateral on the base with the apex placed to the left of the
@@ -118,7 +163,8 @@ wheel / pinch to zoom; the magnet button toggles catching (snapping).
   - **Z-order** — **To back** / **To front** in the inspector move the
     selection to the bottom / top of the drawing (items later in the list draw
     on top and are hit first). With several shapes selected their relative
-    order is kept.
+    order is kept. A toast confirms it (e.g. *“Circle 1 brought to front”* —
+    or says it is already there).
 - **Multi-selection** — Ctrl/⌘-click or Shift-click shapes to add or remove
   them; on touch, press-and-hold a shape to toggle it; **Ctrl+A** selects every
   shape. **Ctrl-drag** (⌘-drag on macOS) on the Draw sheet draws a dashed
@@ -142,9 +188,10 @@ wheel / pinch to zoom; the magnet button toggles catching (snapping).
     appended in drawing order (type `Star` → `Star 1`, `Star 2`, …; one undo
     reverts the rename).
   - Copy, cut, paste and duplicate work on the whole selection (duplicates /
-    pasted copies land 10 mm down-right and become the new selection; one undo
-    reverts the batch). Pattern, text/font settings and other per-shape
-    details are still edited one shape at a time.
+    pasted copies land in exactly the same position as the original, become
+    the new selection, and a toast confirms it; one undo reverts the batch).
+    Pattern, text/font settings and other per-shape details are still edited
+    one shape at a time.
 - **Number fields take little sums and arrow steps** — anywhere a number is
   accepted you can type an expression: `123+10`, `30+15`, `2000*2`, `120/4`,
   `(50-10)*2`, `-1.5`, and a decimal comma (`12,5`). Enter applies and shows
@@ -179,23 +226,44 @@ wheel / pinch to zoom; the magnet button toggles catching (snapping).
   between whole steps), rotate (shifts or turns the weave), bleed (`+` grows
   the frame past the edge, `−` pulls it inside; ±5 mm). Strings that would
   leave a concave shape are clipped to it. N and T are independent: T can
-  exceed N (it simply wraps).
+  exceed N (it simply wraps). A shape’s pattern starts from the **last pattern
+  you edited** — N, T, fractional T, rotate, bleed and style are remembered
+  (also across sessions, in `loom.pattern.v1`), so switching *String pattern*
+  on for the next shape continues with the same weave settings.
 - **Copy / paste / cut / duplicate** — Ctrl+C, Ctrl+X (cut = copy + delete the
-  shape(s) and their layout rows), Ctrl+V, Ctrl+D (copies land 10 mm
-  down-right). Works on the whole selection. Arrow keys nudge the selection
-  1 mm (Shift: 10 mm).
+  shape(s) and their layout rows), Ctrl+V, Ctrl+D. Copies sit in exactly the
+  same position as the original (drag the new copy away) and a toast names it.
+  Works on the whole selection. Arrow keys nudge the selection 1 mm (Shift:
+  10 mm).
 - **Undo / redo** — toolbar buttons or Ctrl+Z / Ctrl+Shift+Z. Continuous edits
-  (drags, slider scrubs) count as one step. The sheet autosaves to
+  (drags, slider scrubs) count as one step. The project autosaves to
   `localStorage` after every change.
-- **Load an example** fills the sheet with a ready-made cardioid circle and a
-  patterned polygon, plus a 4-row layout — Undo brings your own sheet back.
+- **Load an example** (Draw panel, empty sheet) fills the active sheet with a
+  ready-made cardioid circle and a patterned polygon, plus a 4-row layout —
+  Undo brings your own sheet back.
 
 ## Project menu (top bar)
 
 The ☰ button holds **Save project** (downloads `loom-YYYYMMDD-HHMM.json`
-with the sheet, shapes, patterns and layout), **Export SVG…**, **Open
-project…** (opens a saved file; anything invalid is rejected untouched; a
-valid open is one undoable step), **Load an example** and **New sheet**.
+with every sheet — name, drawing, patterns and layout — and which sheet was
+active), **Export SVG…** (the active sheet), **Open project…** (opens a saved
+file; anything invalid is rejected untouched; a valid open is one undoable
+step; older single-sheet files open as one sheet), **Duplicate sheet**,
+**Rename sheet…**, **New project** (one empty sheet on the same work area) and
+**How to use** (opens the guide on the tab you are on).
+
+## How to use
+
+The **How to use** guide is in the ☰ project menu and as a **How to use**
+button at the bottom of the Draw, Layout and Laser panels (it gravitates to
+the bottom when a panel is short and scrolls away with the content when the
+panel is long). It opens on the tab
+you came from and has a Draw / Layout / Laser switcher inside. Each tab gives
+a short, structured tour of its main buttons and good-to-knows — making a
+shape and editing nodes, multi-selection and the selection box, string
+patterns, sheets, adding rows and batch edits, connecting, zeroing, test runs
+and plotting. The panels themselves keep only the notes you need right where
+you are; the longer explanations live in the guide.
 
 **Export SVG…** offers two flavours (or `loom-job-…svg` / `loom-drawing-…svg`
 file names):
@@ -354,7 +422,7 @@ job alone. The app's pause/stop are conveniences, not a safety interlock.
 src/
   geometry.ts   points, rings, clipping, offsetting, arc-length perimeter
   pattern.ts    the weave: Classic (i/N → T·i/N) and Rose (r = cos(T·θ)), + phase
-  doc.ts        shapes, layout entries, transforms, demo, sanitise, pattern cache
+  doc.ts        shapes, layout entries, transforms, demo, project/sheets, sanitise, pattern cache
   snap.ts       catching: points of interest → edges → mm grid; moving-shape snap
   expr.ts       arithmetic for number fields (123+10, 2*(3+4), 12,5 …)
   fonts.ts      font arts: glyph outline layout, contour segments, solid hatch
@@ -365,7 +433,7 @@ src/
   view.ts       mm ↔ screen viewport (y-up)
   machine/      GRBL controller, Web Serial transport, simulator
   app.ts        state, gestures, rendering, overlays, project files, laser job
-  ui/           DOM helpers, icons, inspector / layout / laser panels
+  ui/           DOM helpers, icons, inspector / layout / laser panels, help guide
   style.css     paper theme
 scripts/
   build-fonts.mjs  extracts glyphs from OFL fonts + Hershey data into fontData.ts

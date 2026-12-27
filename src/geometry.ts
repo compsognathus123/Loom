@@ -256,6 +256,57 @@ export function nearestOnRing(pts: Vec2[], p: Vec2): RingHit | null {
   return best;
 }
 
+export type GhostKind = 'straight' | 'corner';
+
+export interface GhostPoint {
+  p: Vec2;
+  kind: GhostKind;
+  /** length of the proposed segment in mm (the previous segment's length) */
+  len: number;
+  /** smaller angle in degrees the pill will show once placed (180 = straight on) */
+  ang: number;
+  /** heading of the proposed segment in degrees */
+  heading: number;
+}
+
+/**
+ * Ghost points proposed while drawing a polygon. Once two points exist the
+ * last segment suggests two possible next corners that can be snapped to:
+ *   straight — repeat the last segment: same length, same heading (straight on)
+ *   corner   — repeat the last corner: same segment length and the same turn.
+ *              With only the first segment the turn is its signed heading
+ *              against the sheet's +X axis (what the first pill shows).
+ * Proposals that would land on an existing point, and a corner proposal
+ * that coincides with the straight one, are left out.
+ */
+export function polygonGhosts(pts: Vec2[]): GhostPoint[] {
+  const n = pts.length;
+  if (n < 2) return [];
+  const last = pts[n - 1];
+  const prev = pts[n - 2];
+  const vx = last.x - prev.x;
+  const vy = last.y - prev.y;
+  const L = Math.hypot(vx, vy);
+  if (L < 1e-6) return [];
+  const hOut = (Math.atan2(vy, vx) * 180) / Math.PI;
+  const hIn = n >= 3 ? (Math.atan2(prev.y - pts[n - 3].y, prev.x - pts[n - 3].x) * 180) / Math.PI : 0;
+  const turn = normDeg(hOut - hIn);
+  const nearExisting = (p: Vec2): boolean => pts.some((q) => dist(p, q) < 0.25);
+  const out: GhostPoint[] = [];
+  const straight: Vec2 = { x: last.x + vx, y: last.y + vy };
+  if (!nearExisting(straight)) {
+    out.push({ p: straight, kind: 'straight', len: L, ang: 180, heading: normDeg(hOut) });
+  }
+  if (Math.abs(turn) >= 2) {
+    const h = ((hOut + turn) * Math.PI) / 180;
+    const corner: Vec2 = { x: last.x + L * Math.cos(h), y: last.y + L * Math.sin(h) };
+    if (!nearExisting(corner) && dist(corner, straight) > 0.05) {
+      out.push({ p: corner, kind: 'corner', len: L, ang: Math.abs(turn), heading: normDeg(hOut + turn) });
+    }
+  }
+  return out;
+}
+
 /**
  * Offset a closed ring. Positive d grows it. The vertex order and the start
  * vertex are preserved, so arc-length walks (and patterns) never flip.

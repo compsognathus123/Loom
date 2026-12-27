@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { evalNumeric } from '../src/expr';
-import { bboxOf, circleRing, dist, makePerimeter, nearestOnRing, segmentInfo, shapePreview, signedArea, type Ring } from '../src/geometry';
+import { bboxOf, circleRing, dist, makePerimeter, nearestOnRing, polygonGhosts, segmentInfo, shapePreview, signedArea, type Ring } from '../src/geometry';
 import {
   COLORS,
   baseAngle,
   baseSide,
+  cloneProject,
   isEqui,
   itemBBox,
   itemRing,
@@ -12,9 +13,15 @@ import {
   itemsByName,
   itemsTouchingRect,
   newDoc,
+  newProject,
+  newSheet,
   opAllowed,
   patternSegments,
+  projectFromDoc,
+  projectsEqual,
   sanitizeDoc,
+  sanitizePattern,
+  sanitizeProject,
 } from '../src/doc';
 import {
   FONTS,
@@ -1270,6 +1277,156 @@ describe('Add from drawing name order (itemsByName)', () => {
   });
 });
 
+// ------------------------------------------------------------------ polygon ghost corners while drawing
+
+describe('polygon ghost corners (polygonGhosts)', () => {
+  const at = (x: number, y: number) => ({ x, y });
+
+  it('needs at least two points (a previous segment)', () => {
+    expect(polygonGhosts([])).toEqual([]);
+    expect(polygonGhosts([at(5, 5)])).toEqual([]);
+    expect(polygonGhosts([at(5, 5), at(5, 5)])).toEqual([]); // zero-length segment
+  });
+
+  it('first segment horizontal: only the straight continuation is proposed (corner would coincide)', () => {
+    const g = polygonGhosts([at(10, 10), at(20, 10)]);
+    expect(g).toHaveLength(1);
+    expect(g[0].kind).toBe('straight');
+    expect(g[0].p).toEqual(at(30, 10));
+    expect(g[0].len).toBeCloseTo(10, 9);
+    expect(g[0].ang).toBe(180);
+    expect(g[0].heading).toBeCloseTo(0, 9);
+  });
+
+  it('first segment at 45°: straight on plus the corner using the heading against the sheet (+X) as the previous angle', () => {
+    const g = polygonGhosts([at(0, 0), at(10, 10)]);
+    const L = Math.hypot(10, 10);
+    expect(g.map((x) => x.kind)).toEqual(['straight', 'corner']);
+    // straight: same length (L) and heading (45°) again
+    expect(g[0].p.x).toBeCloseTo(20, 9);
+    expect(g[0].p.y).toBeCloseTo(20, 9);
+    expect(g[0].len).toBeCloseTo(L, 9);
+    expect(g[0].ang).toBe(180);
+    expect(g[0].heading).toBeCloseTo(45, 9);
+    // corner: turn by the 45° heading again → new heading 90°, same length
+    expect(g[1].p.x).toBeCloseTo(10, 9);
+    expect(g[1].p.y).toBeCloseTo(10 + L, 9);
+    expect(g[1].len).toBeCloseTo(L, 9);
+    expect(g[1].ang).toBeCloseTo(45, 9);
+    expect(g[1].heading).toBeCloseTo(90, 9);
+  });
+
+  it('after a corner the ghost repeats the same corner angle and segment length (square → hexagon style)', () => {
+    // right angle at B: A(0,0) → B(10,0) → C(10,10)
+    const g = polygonGhosts([at(0, 0), at(10, 0), at(10, 10)]);
+    expect(g.map((x) => x.kind)).toEqual(['straight', 'corner']);
+    expect(g[0].p).toEqual(at(10, 20)); // straight up
+    expect(g[0].ang).toBe(180);
+    // corner: heading 90° + turn 90° = 180°, length 10 → the square's fourth corner
+    expect(g[1].p.x).toBeCloseTo(0, 9);
+    expect(g[1].p.y).toBeCloseTo(10, 9);
+    expect(g[1].len).toBeCloseTo(10, 9);
+    expect(g[1].ang).toBeCloseTo(90, 9);
+    expect(g[1].heading).toBeCloseTo(180, 9);
+    // turning right keeps turning right
+    const cw = polygonGhosts([at(0, 0), at(10, 0), at(10, -10)]);
+    expect(cw[0].p).toEqual(at(10, -20));
+    expect(cw[1].p.x).toBeCloseTo(0, 9);
+    expect(cw[1].p.y).toBeCloseTo(-10, 9);
+    expect(cw[1].ang).toBeCloseTo(90, 9);
+    expect(Math.abs(Math.abs(cw[1].heading) - 180)).toBeLessThan(1e-9);
+  });
+
+  it('a proposal that would land on an existing point is skipped (closing the square at its start)', () => {
+    // three sides of a square: the corner proposal is exactly the starting point A
+    const g = polygonGhosts([at(0, 0), at(10, 0), at(10, 10), at(0, 10)]);
+    expect(g).toHaveLength(1);
+    expect(g[0].kind).toBe('straight');
+    expect(g[0].p.x).toBeCloseTo(-10, 9);
+    expect(g[0].p.y).toBeCloseTo(10, 9);
+  });
+});
+
+// ------------------------------------------------------------------ project sheets
+
+describe('project with multiple sheets', () => {
+  const docOf = (name: string, layout = false): Record<string, unknown> => ({
+    items: [{ id: 'c', kind: 'circle', name, points: [{ x: 50, y: 50 }], radius: 20 }],
+    layout: layout ? [{ id: 'e1', itemId: 'c', op: 'outline', power: 20, speed: 2000, passes: 1 }] : [],
+  });
+
+  it('newProject / newSheet / projectFromDoc build a clean one-sheet project', () => {
+    const p = newProject();
+    expect(p.sheets).toHaveLength(1);
+    expect(p.sheets[0].name).toBe('Sheet 1');
+    expect(p.seq).toBe(2);
+    expect(p.sheets[0].doc.items).toEqual([]);
+    expect(p.sheets[0].doc.layout).toEqual([]);
+    expect(p.sheets[0].doc.sheet).toEqual({ w: 410, h: 400 });
+    const s2 = newSheet('Board B', { w: 300, h: 220 });
+    expect(s2.name).toBe('Board B');
+    expect(s2.doc.sheet).toEqual({ w: 300, h: 220 });
+    expect(s2.doc.items).toEqual([]);
+    const d = newDoc();
+    d.items.push({ id: 'x', kind: 'line', name: 'Line 1', color: COLORS[0], points: [{ x: 0, y: 0 }, { x: 10, y: 10 }], rotation: 0, pattern: null });
+    const fromDoc = projectFromDoc(d, 'Legacy');
+    expect(fromDoc.sheets).toHaveLength(1);
+    expect(fromDoc.sheets[0].name).toBe('Legacy');
+    expect(fromDoc.sheets[0].doc).toBe(d);
+    expect(fromDoc.seq).toBe(2);
+  });
+
+  it('sanitizeProject keeps each sheet separate, shares the work area and fixes names/ids', () => {
+    const clean = sanitizeProject({
+      seq: 2,
+      sheets: [
+        { id: 'a', name: 'Front', doc: { sheet: { w: 300, h: 250 }, items: docOf('Circle 1').items, layout: docOf('Circle 1', true).layout } },
+        { id: 'b', name: '  Back  ', doc: { sheet: { w: 900, h: 900 }, items: docOf('Circle 2').items } },
+        { id: 'a', name: '', doc: { items: [] } }, // duplicate id → fresh id; blank name → "Sheet 3"
+        { id: 'c', name: 'Sheet 7', doc: { items: [] } },
+        { id: 'bad', name: 'Broken', doc: { nope: true } }, // invalid doc → skipped
+      ],
+    })!;
+    expect(clean).not.toBeNull();
+    expect(clean.sheets.map((s) => s.name)).toEqual(['Front', 'Back', 'Sheet 3', 'Sheet 7']);
+    expect(new Set(clean.sheets.map((s) => s.id)).size).toBe(4);
+    expect(clean.sheets[2].id).not.toBe('a');
+    // sheets keep their own items + layout
+    expect(clean.sheets[0].doc.items.map((i) => i.name)).toEqual(['Circle 1']);
+    expect(clean.sheets[0].doc.layout).toHaveLength(1);
+    expect(clean.sheets[1].doc.items.map((i) => i.name)).toEqual(['Circle 2']);
+    expect(clean.sheets[1].doc.layout).toEqual([]);
+    // shared work area: everyone gets the first sheet's size
+    expect(clean.sheets.map((s) => s.doc.sheet)).toEqual([
+      { w: 300, h: 250 },
+      { w: 300, h: 250 },
+      { w: 300, h: 250 },
+      { w: 300, h: 250 },
+    ]);
+    // next default name is past "Sheet 7"
+    expect(clean.seq).toBe(8);
+    // legacy Doc as input → not a project
+    expect(sanitizeProject(docOf('Circle 1'))).toBeNull();
+    expect(sanitizeProject(null)).toBeNull();
+    expect(sanitizeProject({ sheets: [] })).toBeNull();
+    expect(sanitizeProject({ sheets: [{ id: 'x', name: 'X', doc: { bad: 1 } }] })).toBeNull();
+  });
+
+  it('cloneProject / projectsEqual compare the whole project deeply', () => {
+    const p = sanitizeProject({
+      sheets: [
+        { id: 'a', name: 'Sheet 1', doc: docOf('Circle 1', true) },
+        { id: 'b', name: 'Sheet 2', doc: docOf('Circle 2') },
+      ],
+    })!;
+    const c = cloneProject(p);
+    expect(projectsEqual(p, c)).toBe(true);
+    c.sheets[1].doc.items.push({ id: 'extra', kind: 'circle', name: 'Circle 3', color: COLORS[0], points: [{ x: 1, y: 1 }], radius: 5, rotation: 0, pattern: null });
+    expect(projectsEqual(p, c)).toBe(false);
+    expect(p.sheets[1].doc.items).toHaveLength(1); // the original is untouched
+  });
+});
+
 // ------------------------------------------------------------------ weave styles
 
 describe('weave styles', () => {
@@ -1365,6 +1522,22 @@ describe('weave styles', () => {
     expect(normaliseWeaveStyle('gear')).toBe('classic');
     expect(defaultTForStyle('classic', 90)).toBe(37);
     expect(defaultTForStyle('rose', 90)).toBe(5);
+  });
+
+  it('sanitizePattern validates a stored pattern (e.g. the remembered last-edited pattern)', () => {
+    const p = sanitizePattern({ n: 77, t: 7.5, float: true, phase: 0.25, margin: 2, style: 'rose' })!;
+    expect(p).toEqual({ n: 77, t: 7.5, float: true, phase: 0.25, margin: 2, style: 'rose' });
+    // legacy styles map to Classic, defaults fill the gaps, garbage is rejected
+    expect(sanitizePattern({ n: 20, t: 3, style: 'gear' })).toEqual({
+      n: 20,
+      t: 3,
+      float: false,
+      phase: 0,
+      margin: 0,
+      style: 'classic',
+    });
+    expect(sanitizePattern(null)).toBeNull();
+    expect(sanitizePattern('x')).toBeNull();
   });
 
   it('concave shapes clip every weave style to the frame', () => {

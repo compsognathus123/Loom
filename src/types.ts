@@ -86,6 +86,20 @@ export interface Doc {
   counters: Record<Kind, number>;
 }
 
+/** One sheet in a project: its own drawing + laser layout, plus a name. The work area is shared. */
+export interface Sheet {
+  id: string;
+  name: string;
+  doc: Doc;
+}
+
+/** The whole project: one or more sheets (same work area, same laser connection). */
+export interface Project {
+  sheets: Sheet[];
+  /** next default sheet number for "Sheet N" */
+  seq: number;
+}
+
 export type Section = 'draw' | 'layout' | 'laser';
 
 export type Tool = 'select' | 'polygon' | 'circle' | 'line' | 'square' | 'rect' | 'triangle' | 'text';

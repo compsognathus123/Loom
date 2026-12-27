@@ -33,13 +33,13 @@ export const WEAVE_STYLES: WeaveStyleInfo[] = [
     id: 'classic',
     label: 'Classic',
     tLabel: 'Factor T',
-    hint: 'String i joins perimeter point i to point T·i — classic envelopes (2 cardioid, 3 nephroid…); try other T values and Rotate.',
+    hint: 'String i joins point i to point T·i along the outline — T = 2, 3 … makes the classic envelopes. Try other values and Rotate.',
   },
   {
     id: 'rose',
     label: 'Rose',
     tLabel: 'Petals T',
-    hint: 'Strings trace a rose curve r = cos(T·θ) around the centre of the shape — T is the petal count (try 4, 5, 6, 7).',
+    hint: 'Strings trace a rose curve r = cos(T·θ) around the centre — T is the petal count (try 4–7).',
   },
 ];
 
